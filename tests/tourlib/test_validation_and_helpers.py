@@ -24,6 +24,8 @@ from tourlib.validation import require_mapping, require_named_table, require_str
 @pytest.mark.tourlib
 def test_parse_bind_round_trip() -> None:
     assert parse_bind("localhost:8080") == ("localhost", 8080)
+    assert parse_bind("localhost:0") == ("localhost", 0)
+    assert parse_bind("localhost:65535") == ("localhost", 65535)
 
 
 @pytest.mark.tourlib
@@ -33,6 +35,7 @@ def test_parse_bind_round_trip() -> None:
         ("localhost", "invalid endpoint format"),
         (":8080", "invalid endpoint format"),
         ("localhost:port", "invalid endpoint format"),
+        ("localhost:65536", "invalid endpoint port"),
     ],
 )
 def test_parse_bind_rejects_invalid_endpoints(endpoint: str, message: str) -> None:

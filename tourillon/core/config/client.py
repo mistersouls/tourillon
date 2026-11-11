@@ -48,8 +48,8 @@ class ClientConfigGenerator:
         ca_private_key_path: Path,
         validity_days: int,
         key_size: int,
-        client_address: str = "127.0.0.1:9000",
-        peer_address: str = "127.0.0.1:9001",
+        client_address: str = "127.0.0.1:7000",
+        peer_address: str = "127.0.0.1:7001",
         overwrite: bool,
     ) -> GenerateClientConfigResult:
         if not common_name:

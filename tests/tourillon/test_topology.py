@@ -102,7 +102,7 @@ async def test_merge_registry_returns_accepted_count() -> None:
     )
 
     topology = await manager.snapshot()
-    assert accepted == 1
+    assert accepted == 2
     assert len(topology.ring) == 2
 
     assert topology.registry.get("node-a").epoch == 2  # type: ignore[union-attr]
@@ -189,6 +189,25 @@ def _node_b(
         phase=phase,
         tokens=tokens,
     )
+
+
+@pytest.mark.tourillon
+@pytest.mark.asyncio
+async def test_phase_change_notifies_without_ring_change() -> None:
+    manager = TopologyManager()
+    joining = _node_b(1, MemberPhase.JOINING)
+    ready = _node_b(2, MemberPhase.READY)
+    assert await manager.apply_member(joining)
+    generation = manager.generation
+    serial = (await manager.snapshot()).ring.serial()
+
+    assert await manager.apply_member(ready)
+    assert (await manager.snapshot()).ring.serial() == serial
+    assert await manager.wait_for_change(generation) > generation
+
+    generation = manager.generation
+    assert not await manager.apply_member(joining)
+    assert manager.generation == generation
 
 
 @pytest.mark.tourillon

@@ -121,12 +121,51 @@ class Telemetry(Protocol):
     @property
     def gossip_failed_announcements_total(self) -> CounterMetric: ...
 
+    @property
+    def ae_sweeps_total(self) -> CounterMetric:
+        """Sweeps labeled ``outcome`` (completed, interrupted)."""
+
+    @property
+    def ae_sessions_total(self) -> CounterMetric:
+        """Anti-entropy sessions, labeled ``goal`` and ``outcome``."""
+
+    @property
+    def ae_versions_total(self) -> CounterMetric:
+        """Versions copied by anti-entropy sessions, labeled ``direction``."""
+
+    @property
+    def ae_bytes_total(self) -> CounterMetric:
+        """Value bytes copied by anti-entropy sessions, labeled ``direction``."""
+
+    @property
+    def ae_obligations_total(self) -> CounterMetric:
+        """
+        Replication obligations, labeled ``action``.
+        Events: ``recorded``, ``delivered``, ``dropped``, ``deferred``.
+        """
+
     def start_span(
         self,
         name: str,
         *,
         attributes: Attributes | None = None,
     ) -> AbstractContextManager[Span]: ...
+
+    def inject_context(self) -> bytes:
+        """Encode the current span for an outgoing envelope.
+
+        Return ``b""`` when there is nothing worth propagating (tracing off,
+        no active span, or a span that is not sampled), so that the envelope
+        carries no context at all.
+        """
+
+    def extract_context(self, data: bytes) -> AbstractContextManager[None]:
+        """Make the remote span carried by ``data`` the parent of new spans.
+
+        Without a readable context, new spans start a new trace instead of
+        nesting under whatever span is current. Unknown or malformed context never
+        fails the request.
+        """
 
     async def close(self) -> None: ...
 

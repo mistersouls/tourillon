@@ -19,6 +19,8 @@ from typing import Any
 
 from tourlib.exceptions import ValidationError
 
+DEFAULT_INSPECT_LIMIT = 500
+
 
 @dataclass(frozen=True)
 class NodeInspectRequest:
@@ -28,11 +30,17 @@ class NodeInspectRequest:
     probe_statuses: tuple[str, ...] = ()
     node_id_prefix: str | None = None
     only_anomalies: bool = False
-    limit: int = 1024
+    limit: int = DEFAULT_INSPECT_LIMIT
     cursor: str | None = None
+
+    def __post_init__(self) -> None:
+        self._as_limit(self.limit)
 
     @classmethod
     def from_document(cls, document: Mapping[str, Any]) -> "NodeInspectRequest":
+        if not isinstance(document, Mapping):
+            raise ValidationError("node.inspect request must be a mapping")
+
         phases = cls._as_tuple_of_str(document.get("phases"), "phases")
         probe_statuses = cls._as_tuple_of_str(
             document.get("probe_statuses"), "probe_statuses"
@@ -48,7 +56,7 @@ class NodeInspectRequest:
         only_anomalies = cls._as_bool(
             document.get("only_anomalies", False), "only_anomalies"
         )
-        limit = cls._as_limit(document.get("limit", 500))
+        limit = cls._as_limit(document.get("limit", DEFAULT_INSPECT_LIMIT))
         cursor = document.get("cursor")
         if cursor is not None and (not isinstance(cursor, str) or not cursor):
             raise ValidationError("cursor must be a non-empty string when provided")

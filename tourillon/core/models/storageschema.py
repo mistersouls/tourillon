@@ -15,11 +15,12 @@
 import hashlib
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
-from typing import Any
+from typing import Any, Iterable, Self
 
-from tourlib.models.ts import HLCTimestamp
-from tourlib.models.version import Address
+from tourlib.models.ts import HLCTimestamp, WALL_MS_SIZE
+from tourlib.models.version import Address, Version, Meta
 from tourlib.utils.buffer import BytesWalker
+from tourlib.validation import validate_node_id_size
 
 PID_SIZE = 4
 MAX_QUORUM_WRITE = 255
@@ -30,6 +31,52 @@ class Keyspace(StrEnum):
     LOGS = "logs"
     TAGS = "tags"
     META = "meta"
+
+
+@dataclass(frozen=True, slots=True, order=True, eq=True)
+class KVRef:
+    key: bytes
+    keyspace: Keyspace
+
+
+@dataclass(frozen=True, slots=True, order=True, eq=True)
+class KVPair:
+    key: bytes
+    value: bytes
+    keyspace: Keyspace
+
+    def pairs(self) -> tuple[Keyspace, bytes, bytes]:
+        """Return a tuple of (keyspace, key, value)."""
+        return self.keyspace, self.key, self.value
+
+    def item(self) -> tuple[bytes, bytes]:
+        """Return a tuple of (key, value)."""
+        return self.key, self.value
+
+
+
+@dataclass(frozen=True, slots=True, order=True, eq=True)
+class KVList:
+    keyspace: Keyspace
+    items: Iterable[tuple[bytes, bytes]]
+
+
+@dataclass(frozen=True, slots=True, order=True, eq=True)
+class KeyList:
+    keyspace: Keyspace
+    items: Iterable[bytes]
+
+
+@dataclass(frozen=True, slots=True, eq=True, order=True)
+class RawPrefix:
+    raw: bytes
+
+    def to_bytes(self) -> bytes:
+        return self.raw
+
+    @classmethod
+    def from_bytes(cls, b: bytes) -> Self:
+        return cls(b)
 
 
 @dataclass(frozen=True, slots=True, eq=True, order=True)
@@ -82,6 +129,32 @@ class PartitionAddress:
 
 
 @dataclass(frozen=True, slots=True, eq=True)
+class PartitionTime:
+    pid: Pid
+    wall_ms: int
+
+    def to_bytes(self) -> bytes:
+        """Return a bytes representation of the PartitionTime."""
+        return self.pid.to_bytes() + self.wall_ms.to_bytes(WALL_MS_SIZE, "big")
+
+    @classmethod
+    def from_bytes(cls, b: bytes) -> "PartitionTime":
+        """Create a PartitionTime instance from a bytes representation."""
+        if len(b) != PID_SIZE + WALL_MS_SIZE:
+            raise ValueError(f"Expected {PID_SIZE + WALL_MS_SIZE} bytes, got {len(b)} bytes")
+
+        walker = BytesWalker(b)
+        pid = Pid.walk(walker)
+        wall_ms = walker.read_int(WALL_MS_SIZE, "wall_ms")
+        return cls(pid=pid, wall_ms=wall_ms)
+
+    def key(self) -> Key:
+        address = Address(key=b"", namespace=b"")
+        ts = HLCTimestamp(wall_ms=self.wall_ms, counter=0, node_id="")
+        return Key(pid=self.pid, address=address, ts=ts)
+
+
+@dataclass(frozen=True, slots=True, eq=True)
 class MetaKey:
     pid: Pid
     address: Address
@@ -111,7 +184,12 @@ class MetaKey:
         return cls(pid=pid, address=address)
 
 
-@dataclass(frozen=True, slots=True, eq=True)
+class MetaKind(Enum):
+    OBLIGATION = b"\x01"
+    DIGEST = b"\x02"
+
+
+@dataclass(frozen=True, slots=True, eq=True, order=True)
 class Key:
     pid: Pid
     address: Address
@@ -147,10 +225,24 @@ class Key:
             return self.pid.to_bytes() + self.address.to_bytes() + self.ts.to_bytes()
         return MetaKey(pid=self.pid, address=self.address).to_bytes()
 
+    def to_log_bytes(self) -> bytes:
+        return self.to_bytes(Keyspace.LOGS)
+
+    def to_tag_bytes(self) -> bytes:
+        return self.to_bytes(Keyspace.TAGS)
+
     @classmethod
     def from_bytes(cls, b: bytes, ks: Keyspace) -> "Key":
         walker = BytesWalker(b)
         return cls.walk(walker, ks)
+
+    @classmethod
+    def from_log_bytes(cls, b: bytes) -> "Key":
+        return cls.from_bytes(b, Keyspace.LOGS)
+
+    @classmethod
+    def from_tag_bytes(cls, b: bytes) -> "Key":
+        return cls.from_bytes(b, Keyspace.TAGS)
 
     @classmethod
     def walk(cls, walker: BytesWalker, ks: Keyspace) -> "Key":
@@ -188,7 +280,7 @@ class Key:
         return key + b"\x00"
 
     def __str__(self) -> str:
-        return hashlib.sha256(self.to_bytes(Keyspace.LOGS)).hexdigest()
+        return hashlib.blake2b(self.to_bytes(Keyspace.LOGS)).hexdigest()
 
 
 @dataclass(frozen=True, slots=True, eq=True)
@@ -242,6 +334,11 @@ class TagKind(Enum):
     PHANTOM = b"\x05"
     RESERVED = b"\x06"
     META = b"\x07"
+
+    @classmethod
+    def owned(cls) -> frozenset["TagKind"]:
+        """Return a frozenset of TagKinds that are considered 'owned'."""
+        return frozenset({TagKind.LIVE, TagKind.TOMBSTONE})
 
 
 @dataclass(frozen=True, slots=True, eq=True)
@@ -307,6 +404,9 @@ class TagPayload:
 class Tag:
     kind: TagKind
     payload: TagPayload = field(default_factory=TagPayload)
+
+    def owned(self) -> bool:
+        return self.kind in frozenset({TagKind.LIVE, TagKind.TOMBSTONE})
 
     @classmethod
     def hint(cls, original: "Tag", node_id: str) -> "Tag":
@@ -452,6 +552,7 @@ class Record(KeyTag):
     @classmethod
     def from_bytes(cls, b: bytes, ks: Keyspace) -> "Record":
         """Create a Record instance from a bytes representation."""
+        # todo(souls): to fix, value consumes the rest of the bytes
         walker = BytesWalker(b)
         key = Key.walk(walker, ks)
         value = Value.walk(walker)
@@ -473,6 +574,29 @@ class Record(KeyTag):
         value = Value.from_dict(data["value"])
         tag = Tag.from_dict(data["tag"])
         return cls(key=key, value=value, tag=tag)
+
+    def kv(self, ks: Keyspace) -> KVPair:
+        """Return a KVPair representation of the Record's key-value pair."""
+        if ks not in (Keyspace.LOGS, Keyspace.TAGS):
+            raise ValueError("Keyspace must be either LOGS or TAGS")
+
+        value = self.value.to_bytes() if ks == Keyspace.LOGS else self.tag.to_bytes()
+        return KVPair(
+            key=self.key.to_bytes(ks),
+            value=value,
+            keyspace=ks
+        )
+
+    def version(self) -> Version:
+        """Return a Version representation of the Record."""
+        return Version(
+            address=self.key.address,
+            data=self.value.data,
+            meta=Meta(ts=self.key.ts, quorum_write=self.value.quorum_write)
+        )
+
+    def size(self) -> int:
+        return len(self.to_bytes(Keyspace.LOGS)) + len(self.key.to_bytes(Keyspace.TAGS))
 
 
 @dataclass
@@ -510,14 +634,91 @@ class MetaValue:
         return cls(staging=staging)
 
 
-@dataclass(frozen=True, slots=True, order=True, eq=True)
-class KVRef:
-    key: bytes
-    keyspace: Keyspace
+@dataclass(frozen=True, slots=True, eq=True)
+class ObligationPrefix:
+    target: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.target is not None:
+            self._validate_target(self.target)
+
+    def to_bytes(self) -> bytes:
+        if self.target is None:
+            return MetaKind.OBLIGATION.value
+        return MetaKind.OBLIGATION.value + self._length_prefixed(self.target.encode("utf-8"))
+
+    @classmethod
+    def from_bytes(cls, b: bytes) -> "ObligationPrefix":
+        walker = BytesWalker(b)
+
+        if walker.read_int(1, "metadata kind") != MetaKind.OBLIGATION.value:
+            raise ValueError("metadata key is not a replication obligation")
+
+        if walker.end():
+            target = walker.read_field("obligation target").decode("utf-8")
+            return cls(target=target)
+
+        return cls()
 
 
-@dataclass(frozen=True, slots=True, order=True, eq=True)
-class KVPair:
-    key: bytes
-    value: bytes
-    keyspace: Keyspace
+    @staticmethod
+    def _length_prefixed(value: bytes) -> bytes:
+        if len(value) > 0xFFFF:
+            raise ValueError("metadata field exceeds 65535 bytes")
+        return len(value).to_bytes(2, "big") + value
+
+    @staticmethod
+    def _validate_target(target: str) -> None:
+        if not isinstance(target, str) or not target:
+            raise ValueError("obligation target must be a non-empty string")
+        validate_node_id_size(target)
+
+
+@dataclass(frozen=True, slots=True, eq=True)
+class Obligation:
+    target: str
+    key: Key
+
+
+    @property
+    def ts(self) -> HLCTimestamp:
+        return self.key.ts
+
+    @property
+    def address(self) -> PartitionAddress:
+        return PartitionAddress(self.key.pid, self.key.address)
+
+    def to_bytes(self) -> bytes:
+        prefix = ObligationPrefix(self.target).to_bytes()
+        return prefix + self.key.to_tag_bytes()
+
+    @classmethod
+    def from_bytes(cls, b: bytes) -> "Obligation":
+        walker = BytesWalker(b)
+
+        if walker.read(1, "metadata kind") != MetaKind.OBLIGATION.value:
+            raise ValueError("metadata key is not a replication obligation")
+
+        try:
+            target = walker.read_field("obligation target").decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("obligation target is not valid UTF-8") from exc
+
+        key = Key.walk(walker, Keyspace.TAGS)
+        if walker.read_remaining():
+            raise ValueError("obligation key contains trailing bytes")
+
+        return cls(target=target, key=key)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target": self.target,
+            "key": self.key.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Obligation":
+        return cls(
+            target=data["target"],
+            key=Key.from_dict(data["key"]),
+        )

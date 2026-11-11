@@ -24,6 +24,7 @@ from tourclient.exception import UnknownServiceError
 from tourctl.core.nodejoin import _run_join, join
 from tourlib.adapter import MsgPackSerializer
 from tourlib.envelope import Envelope, build_envelope
+from tourlib.exceptions import ResponseError, UnknownContextError
 from tourlib.models.node import JoinRequest, JoinResponse
 
 
@@ -77,6 +78,24 @@ async def test_run_join_forwards_seeds_and_returns_response(
     assert result.message == "ok"
     transport = cast(_TransportStub, cast(object, service._transport))
     assert transport.calls == [("node.join", JoinRequest(seeds=("seed-a", "seed-b")))]
+
+
+@pytest.mark.tourctl
+@pytest.mark.parametrize("kind", ["node.join.accept", "node.join.reject"])
+async def test_node_service_rejects_malformed_join_response(kind: str) -> None:
+    serializer = MsgPackSerializer()
+    response = build_envelope(
+        kind=kind,
+        payload=serializer.encode({"message": 42}),
+        schema_id=serializer.schema_id,
+    )
+    service = NodeService(
+        transport=cast(Transport, cast(object, _TransportStub(response))),
+        serializer=serializer,
+    )
+
+    with pytest.raises(ResponseError, match="Invalid node join response"):
+        await service.join(JoinRequest())
 
 
 @pytest.mark.tourctl
@@ -141,7 +160,7 @@ async def test_join_formats_missing_context_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def fake_run_join(*args, **kwargs) -> JoinResponse:
-        raise KeyError("prod")
+        raise UnknownContextError("prod")
 
     monkeypatch.setattr("tourctl.core.nodejoin._run_join", fake_run_join)
 

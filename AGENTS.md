@@ -20,9 +20,9 @@ Design pillars actually implemented today:
 - **Preference lists** computed by walking the ring from a partition's successor vnode.
 - **Per-request quorums** (`quorum_read` / `quorum_write` integers), not named consistency levels.
 - **Hybrid logical clocks (HLC)** for last-writer-wins conflict resolution with deterministic tie-breaks.
-- **Hinted handoff** when a preferred replica is not writable, replayed later by a background replayer.
+- **Hinted handoff** when a preferred replica is not writable, delivered by anti-entropy.
 - **Gossip** membership with a phi-accrual failure detector.
-- **Streaming partition transfers** when the ring changes.
+- **Replica anti-entropy** as the convergence point for read repair, hinted handoff, join, drain and periodic reconciliation.
 - **Mandatory mTLS** on every socket, peer and client alike.
 
 > **Originality rule — important.**
@@ -37,7 +37,7 @@ Design pillars actually implemented today:
 | Path | Role |
 | --- | --- |
 | `tourillon/` | Node runtime (the server). Ships the `tourillon` CLI. |
-| `tourillon/core/` | Domain logic: ring, partitioning, placement, gossip, probe, store, transfer, transports, models, ports. **No third-party backend code here.** |
+| `tourillon/core/` | Domain logic: ring, partitioning, placement, gossip, probe, store, anti-entropy, transports, models, ports. **No third-party backend code here.** |
 | `tourillon/infra/` | Concrete adapters: LMDB storage, OpenTelemetry telemetry. |
 | `tourillon/bootstrap/` | Composition root: `deps.py` wiring, `main.py` CLI, `usecases/` commands, `handlers/` envelope handlers. |
 | `tourlib/` | Shared library: envelope framing, transport, wire models, ports (`Serializer`, `Persistence`, `MtlsCrypto`) and their adapters. Used by **all** other packages. |
@@ -45,10 +45,10 @@ Design pillars actually implemented today:
 | `tourctl/` | Operator / user CLI built on `tourclient`. Ships the `tourctl` CLI. |
 | `tests/` | Mirrors the package layout; `tests/e2e/` drives real processes. |
 | `scripts/` | License-header check and the native bundle builder / installers. |
-| `docs/` | `architecture.md` (deep reference) and `backlog.md` (known gaps and bugs). |
+| `docs/` | `architecture.md` (deep reference) and `backlog.md` (known gaps, robustness risks, and open design questions). |
 
-uv workspace members are `tourillon`, `tourctl`, `tourlib`.
-`tourclient` has no `pyproject.toml` of its own — it is force-included into the `tourctl` wheel (`tourctl/pyproject.toml`).
+uv workspace members are `tourillon`, `tourctl`, `tourclient`, and `tourlib`.
+`tourctl` depends on the separately packaged `tourclient`.
 
 ---
 
@@ -60,11 +60,11 @@ Python **3.14+** is required. All commands run through `uv`.
 uv sync --extra dev            # install workspace + dev tools
 uv run pytest                  # full suite, coverage gate (>= 90%)
 uv run pytest -m "not e2e" --no-cov -q              # fast loop, skips e2e
-uv run pytest tests/tourillon/test_store.py          # one file
-uv run pytest tests/tourillon/test_store.py::test_x  # one test
-uv run ruff check .            # lint
-uv run black --check .         # format check
-uv run pre-commit run --all-files                    # all hooks
+uv run pytest tests/tourillon/core/test_storage_service.py --no-cov          # one file
+uv run pytest tests/tourillon/core/test_storage_service.py::test_x --no-cov  # one test
+uv run ruff check path/to/changed.py
+uv run black --check path/to/changed.py
+uv run pre-commit run --files path/to/changed.py     # all applicable hooks
 uv build                       # build distributions
 ```
 
@@ -73,18 +73,20 @@ The end-to-end tests spawn real node processes and dominate the runtime (~60 s w
 you hand the change over — `--no-cov` is required on a partial run because the coverage gate is
 computed over the whole suite.
 
-Baseline you can rely on: **the test suite is green** (705 tests, ~93.9% coverage).
+The suite is expected to stay green. Do not treat historical test counts or
+coverage percentages as a persistent baseline; run the suite for current
+results.
 
 ### Formatting debt — read before running a formatter
 
-`ruff check .` and `black --check .` currently fail **repo-wide on pre-existing code**, not because of your change.
+Repo-wide lint and formatting checks may report pre-existing debt unrelated to your change.
 Therefore:
 
 - **Never run `black .` or `ruff check --fix .` across the whole repository.** That produces a multi-thousand-line diff that buries your actual change and will be rejected.
 - Format and lint **only the files you touched**:
   ```bash
-  uv run black tourillon/core/services/store.py
-  uv run ruff check tourillon/core/services/store.py
+  uv run black tourillon/core/services/storage.py
+  uv run ruff check tourillon/core/services/storage.py
   ```
 - Treat pre-existing violations in files you did not touch as out of scope.
 
@@ -101,6 +103,7 @@ Therefore:
 7. **Never commit secrets, certificates or key material.** `.certs/`, `.config/`, `.data/` are git-ignored; keep generated material there or in `tmp_path`.
 8. **Do not change `uv.lock` by hand.** It is committed deliberately for reproducible builds.
 9. **Add tests for both success and failure paths** whenever you change runtime behaviour.
+10. **No backward compatibility yet.** Tourillon has no public release (versions are `0.1.0.devN`). Wire formats, storage layouts and config may change freely: do not add compatibility shims, lenient decoding of missing fields, or migration code for older nodes or data.
 
 ---
 
@@ -134,7 +137,7 @@ Every Python file begins with exactly this block, before any import or docstring
 
 Domain code depends on **protocols**, never on concrete backends.
 
-- Protocols live in `tourillon/core/ports/` (`Storage`, `SessionProvider`, `Session`, `Batch`, `StorageProvider`, `Telemetry`, `TelemetryProvider`) and in `tourlib/port/` (`Serializer`, `Persistence`, `MtlsCrypto`).
+- Protocols live in `tourillon/core/ports/` (`Storage`, `Transactional`, `Transaction`, `StorageProvider`, `Telemetry`, `TelemetryProvider`) and in `tourlib/port/` (`Serializer`, `Persistence`, `MtlsCrypto`).
 - Implementations live in `tourillon/infra/` and `tourlib/adapter/`.
 - Selection happens **only** in `tourillon/bootstrap/deps.py`.
 
@@ -178,13 +181,14 @@ Rules:
 4. the registry entry in `tourclient/core/services/registry.py` (including `supported_endpoints`).
 
 Current endpoint matrix: `probe` → client+peer, `kv` → client+peer, `node` → peer, `inspect` → peer.
-Purely internal kinds (`gossip.*`, `replication.*`, `transfer.*`) intentionally have **no** client service.
+Purely internal kinds (`gossip.*`, `replication.*`, `ae.*`) intentionally have **no** client service.
 
 ### Storage
 
-- Every operation is scoped to a **partition group**: get a `SessionProvider` with `storage.session_provider_for(group)`, then `async with provider.session(write=True) as session:`.
-- Use `session.batch()` when several operations belong together; a single `await batch.result()` resolves them.
+- Every operation is scoped to a **partition group**: get a `Transactional` with `storage.transactional_for(group)`, then `async with provider.transaction(write=True) as txn:`.
+- Schedule related operations in the same transaction and await their results.
 - Keyspaces and key/value schema types live in `tourillon/core/models/storageschema.py`. Do not invent ad-hoc key encodings.
+- `LocalStore.apply()` (AE), `put()` and `hint()` enforce a per-address **version retention** (`retention_versions`, default 2, validated in `LocalStore.__init__`): `apply` returns a `WriteDisposition` per record (`"applied"`, `"already_present"`, `"ignored_retention"`), and all three delete older stored versions through `Session.delete_record_many` in the same transaction. Every AE `Scope` carries the sender's `retention_versions`; a peer with a different policy rejects the request.
 
 ### Configuration and node state
 
@@ -229,6 +233,10 @@ Both CLIs use **cyclopts** (not click/typer/argparse).
 - Keep changes surgical. Do not reformat, re-sort imports, or "tidy" files you were not asked to change.
 - Respect the layering: `core` → ports only; `infra`/`adapter` → implementations; `bootstrap` → wiring.
 - Keep functions under complexity 8 and keep the license header intact.
+- Keep code visually readable: separate logical steps in functions with blank
+  lines where useful, rather than packing the whole body into one block.
+  Follow the detailed Python readability rules in `.github/instructions/python.instructions.md`;
+  a formatter does not replace this review.
 - Prefer `logger` from `tourillon.core.log` over `print` in runtime code.
 
 **Before declaring done**
@@ -255,10 +263,10 @@ Both CLIs use **cyclopts** (not click/typer/argparse).
 | Task | Entry points |
 | --- | --- |
 | Add a client-visible operation | `tourlib/models/` → `tourillon/bootstrap/handlers/` → `tourclient/core/services/` → `registry.py` → `tourctl/bootstrap/usecases/` |
-| Change read/write/replication semantics | `tourillon/core/services/store.py`, `tourillon/core/partition/placement.py` |
+| Change read/write/replication semantics | `tourillon/core/services/storage.py`, `tourillon/core/partition/placement.py` |
 | Change membership or failure detection | `tourillon/core/gossip/`, `tourillon/core/probe/` |
 | Change ring / partition math | `tourillon/core/spaces/`, `tourillon/core/partition/partitioner.py` |
 | Change startup / shutdown / join | `tourillon/core/services/lifecycle.py`, `tourillon/core/manager.py` |
-| Change rebalancing | `tourillon/core/transfer/`, `tourillon/core/services/transfer.py` |
+| Change replica convergence | `tourillon/core/ae/`, `tourillon/core/services/ae.py` |
 | Add a storage capability | `tourillon/core/ports/storage.py` → `tourillon/infra/storage/` → `bootstrap/deps.py` |
 | Add a CLI command | `tourctl/bootstrap/usecases/` + `tourctl/core/` (or `tourillon/bootstrap/usecases/`) |

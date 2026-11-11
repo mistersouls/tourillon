@@ -70,3 +70,21 @@ def test_hlc_timestamp_walk_rejects_invalid_node_id_encoding() -> None:
 
     with pytest.raises(UnicodeDecodeError):
         HLCTimestamp.from_bytes(data)
+
+
+@pytest.mark.tourlib
+def test_hlc_order_matches_encoded_order_for_different_node_id_lengths() -> None:
+    timestamps = [
+        HLCTimestamp(wall_ms=10, counter=1, node_id=node)
+        for node in ("node-9", "node-10", "a", "é", "aa")
+    ]
+    timestamps.extend(
+        [
+            HLCTimestamp(wall_ms=9, counter=2, node_id="z"),
+            HLCTimestamp(wall_ms=10, counter=2, node_id="a"),
+        ]
+    )
+
+    assert sorted(timestamps) == sorted(timestamps, key=HLCTimestamp.to_bytes)
+    assert timestamps[0] < timestamps[1]
+    assert timestamps[1] > timestamps[0]

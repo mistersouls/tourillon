@@ -1,8 +1,7 @@
 # Current capabilities and limitations
 
-Tourillon is a development preview, not a production-ready service. Releases
-may introduce incompatible changes. Do not use it for critical or
-irreplaceable data.
+Tourillon is a development preview, not a production-ready service. It has no
+public stability guarantee. Do not use it for critical or irreplaceable data.
 
 ## What you can try today
 
@@ -12,8 +11,10 @@ irreplaceable data.
 - Distribute and replicate data across nodes using hash-based placement.
 - Request numeric read and write quorums for individual operations.
 - Authenticate client and peer connections with mandatory mTLS.
-- Inspect nodes and use join-time data transfers, hinted handoff, background
-  read repair, and on-demand repair of an under-replicated write.
+- Inspect nodes and use join synchronization and replica anti-entropy.
+- Deliver hinted handoff and background read repair through the same
+  anti-entropy convergence path used for join, drain, and periodic repair.
+- Resume an under-replicated write explicitly through `kv.repair`.
 
 These mechanisms are implemented; their presence is not a guarantee of
 production reliability or a particular performance level.
@@ -27,8 +28,9 @@ production reliability or a particular performance level.
 | Consistency | Quorums are per-request integers, not named strong/eventual consistency guarantees. |
 | Conflicts | Concurrent updates are resolved automatically; application-level merge and preservation of every concurrent value are not provided. |
 | Placement | Replicas are not placed according to rack, zone, or region anti-affinity. |
-| Membership changes | Transfers are join-driven; graceful node removal and general steady-state rebalancing are not implemented. |
-| Repair | Read repair and explicit write repair exist; proactive replica-data anti-entropy outside the read path is not implemented. |
+| Membership changes | Join and drain use AE synchronization; completion depends on reachable peers and settled views. |
+| Repair | Read repair and handoff persist obligations that AE delivers; periodic sweeps reconcile cold divergence. Explicit `kv.repair` resumes a missing write quorum. |
+| Version history | Every local write (client, replication, hint, anti-entropy) keeps the two newest versions of each key and deletes older ones in the same transaction; the retention is fixed and not configurable yet. |
 | Scale | 10,000 nodes is a design objective, not a benchmarked or supported deployment size. |
 
 The [Docker Compose example](../examples/docker/README.md) is a single-node
@@ -41,10 +43,7 @@ network partitions or node failures.
 `Quorum W` in the client output is the write quorum requested for that stored
 version, **not the number of replicas that acknowledged it**. Request models
 default an omitted write quorum to `1`; reads also default to a quorum of `1`.
-For compatibility, handlers treat an explicit `null` quorum as omitted. An
-empty answer from a replica counts as a read response.
-Older versions written before this default was introduced may retain a `0`
-marker. Stored markers are not rewritten on reads.
+An empty answer from a replica counts as a read response.
 
 For a single-node example, request one acknowledgement explicitly:
 
@@ -59,4 +58,4 @@ current release. The [product vision](principles.md) describes future goals,
 not additional capabilities available today.
 
 For implementation details and contributor work items, see the
-[architecture reference](architecture.md) and [internal backlog](backlog.md).
+[architecture reference](architecture.md) and [backlog](backlog.md).

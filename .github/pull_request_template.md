@@ -28,7 +28,7 @@ See AGENTS.md for the working agreement.
 <!-- Delete if not applicable. -->
 
 - [ ] Data layout unchanged (hash function, `pshift`/`gshift`, token derivation, key encodings)
-- [ ] Wire protocol unchanged (header struct, protocol version, schema id), or compatibility is handled and tested
+- [ ] Wire protocol unchanged (header struct, protocol version, schema id), or the breaking change is implemented and tested across all affected components
 - [ ] Conflict ordering remains a total order, identical on every node
 - [ ] New or changed operations are idempotent on retry
 - [ ] Every new network call has a timeout; every new background task is cancelled and awaited on shutdown

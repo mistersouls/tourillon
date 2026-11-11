@@ -17,7 +17,12 @@ from dataclasses import dataclass
 
 from tourclient.exception import UnknownServiceError
 from tourlib import ValidationError
-from tourlib.exceptions import ProtocolError, ResponseError
+from tourlib.exceptions import (
+    ProtocolError,
+    ResponseError,
+    ResponseTimeoutError,
+    UnknownContextError,
+)
 
 
 @dataclass(frozen=True)
@@ -69,14 +74,22 @@ NODE_JOIN_ERROR_PROFILE = ErrorProfile(
     invalid_response="Tourillon node returned an invalid join response",
 )
 
+NODE_DRAIN_ERROR_PROFILE = ErrorProfile(
+    action_failed="Node drain failed",
+    tls_failed="TLS setup or handshake failed during node drain",
+    refused="Tourillon node refused the drain connection",
+    unreachable="Unable to reach the Tourillon node for drain",
+    invalid_response="Tourillon node returned an invalid drain response",
+)
+
 
 def _config_error_message(exc: Exception, context_name: str | None) -> str | None:
     if isinstance(exc, FileNotFoundError):
         return f"Unable to load the Tourillon client config: {exc}"
+    if isinstance(exc, UnknownContextError):
+        return f"Unknown client context {exc} in the Tourillon client config."
     if isinstance(exc, KeyError):
-        if context_name is not None:
-            return f"Unknown client context '{context_name}' in the Tourillon client config."
-        return f"Missing client configuration entry: {exc}"
+        return f"Missing expected entry: {exc}"
     if isinstance(exc, (ValidationError, ValueError)):
         return f"Invalid Tourillon client configuration: {exc}"
     return None
@@ -85,6 +98,8 @@ def _config_error_message(exc: Exception, context_name: str | None) -> str | Non
 def _transport_error_message(exc: Exception, profile: ErrorProfile) -> str | None:
     if isinstance(exc, ssl.SSLError):
         return f"{profile.tls_failed}: {exc}"
+    if isinstance(exc, (TimeoutError, ResponseTimeoutError)):
+        return f"{profile.action_failed}: request timed out{f': {exc}' if str(exc) else ''}"
     if isinstance(exc, ConnectionRefusedError):
         return f"{profile.refused}: {exc}"
     if isinstance(exc, OSError):
@@ -102,6 +117,8 @@ def handle_error(
     context_name: str | None,
     profile: ErrorProfile = GENERIC_ERROR_PROFILE,
 ) -> str:
+    if isinstance(exc, ssl.SSLError):
+        return f"{profile.tls_failed}: {exc}"
     config_error = _config_error_message(exc, context_name)
     if config_error is not None:
         return config_error

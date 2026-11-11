@@ -119,13 +119,22 @@ def _node_info_payload() -> dict[str, object]:
             "ae_diverged": 4,
             "last_ae_peer": "node-2",
             "last_ae_at": "2026-08-16T09:14:58Z",
-            "bootstrap_ok": 1,
-            "bootstrap_err": 0,
+            "bootstrap_ok_total": 1,
+            "bootstrap_err_total": 0,
             "last_hot_failure": None,
             "last_ae_failure": None,
             "last_stop_failure": None,
         },
     }
+
+
+@pytest.mark.tourctl
+@pytest.mark.parametrize("limit", [0, -1])
+async def test_node_inspect_rejects_invalid_limit_before_connecting(limit: int) -> None:
+    with pytest.raises(
+        SystemExit, match="Invalid node inspect request: limit must be > 0"
+    ):
+        await inspect_node("127.0.0.1:7001", limit=limit)
 
 
 @pytest.mark.asyncio
@@ -165,6 +174,7 @@ async def test_node_inspect_returns_human_readable_output(tmp_path: Path) -> Non
     assert "node-2" in output
     assert "SUSPECT" in output
     assert "(w)" in output
+    assert "Bootstrap:          ok=1 err=0" in output
 
 
 @pytest.mark.asyncio

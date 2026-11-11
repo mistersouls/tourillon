@@ -15,6 +15,7 @@
 import asyncio
 import ssl
 import time
+from collections.abc import Callable
 from typing import cast
 
 import pytest
@@ -36,11 +37,14 @@ class _FakeEnvelopeClient:
         tls_ctx: ssl.SSLContext,
         fd: object | None = None,
         logger: object | None = None,
+        *,
+        context: Callable[[], bytes] | None = None,
     ) -> None:
         self.bind = bind
         self.tls_ctx = tls_ctx
         self.fd = fd
         self.logger = logger
+        self.context = context
         self.is_connected = False
         self.connect_delay = 0.0
         self.connect_calls = 0
@@ -228,6 +232,148 @@ async def test_acquire_creates_and_reuses_client(
 
 
 @pytest.mark.tourillon
+async def test_connecting_peer_does_not_block_other_peers_or_leases(
+    tls_ctx: ssl.SSLContext,
+    telemetry: Telemetry,
+    fd_provider: FailureDetectorProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered, finish = asyncio.Event(), asyncio.Event()
+    original = _FakeEnvelopeClient.connect
+
+    async def connect(client: _FakeEnvelopeClient) -> None:
+        if client.bind.endswith(":4000"):
+            entered.set()
+            await finish.wait()
+        await original(client)
+
+    monkeypatch.setattr(_FakeEnvelopeClient, "connect", connect)
+    pool = PeerPool(
+        tls_ctx,
+        _as_topologymgr(_TopologyManagerStub()),
+        fd_provider,
+        telemetry,
+        max_size=2,
+        max_overflow=0,
+    )
+    first = asyncio.create_task(pool.acquire("peer-a"))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        second = await asyncio.wait_for(pool.acquire("peer-b"), 1)
+        await asyncio.wait_for(pool.release("peer-b", second), 1)
+        same_started = asyncio.Event()
+
+        async def acquire_same():
+            same_started.set()
+            return await pool.acquire("peer-a")
+
+        same = asyncio.create_task(acquire_same())
+        await asyncio.wait_for(same_started.wait(), 1)
+        assert not same.done()
+
+        finish.set()
+        first_client, same_client = await asyncio.wait_for(
+            asyncio.gather(first, same), 1
+        )
+        assert first_client is same_client
+        assert (
+            len(
+                [
+                    item
+                    for item in _FakeEnvelopeClient.created
+                    if item.bind.endswith(":4000")
+                ]
+            )
+            == 1
+        )
+        await pool.release("peer-a", first_client)
+        await pool.release("peer-a", same_client)
+    finally:
+        finish.set()
+        await pool.shutdown()
+
+
+@pytest.mark.tourillon
+async def test_connect_reservation_is_released_when_cancelled(
+    tls_ctx: ssl.SSLContext,
+    telemetry: Telemetry,
+    fd_provider: FailureDetectorProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered = asyncio.Event()
+    original = _FakeEnvelopeClient.connect
+
+    async def connect(client: _FakeEnvelopeClient) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(_FakeEnvelopeClient, "connect", connect)
+    pool = PeerPool(
+        tls_ctx,
+        _as_topologymgr(_TopologyManagerStub()),
+        fd_provider,
+        telemetry,
+        max_size=1,
+        max_overflow=0,
+        priority_size=0,
+    )
+    task = asyncio.create_task(pool.acquire("peer-a"))
+    await asyncio.wait_for(entered.wait(), 1)
+    with pytest.raises(TimeoutError, match="pool is saturated"):
+        await pool.acquire("peer-b")
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert pool._connecting == {}
+    assert _FakeEnvelopeClient.created[0].close_calls == 1
+    monkeypatch.setattr(_FakeEnvelopeClient, "connect", original)
+    client = await asyncio.wait_for(pool.acquire("peer-b"), 1)
+    await pool.release("peer-b", client)
+    await pool.shutdown()
+
+
+@pytest.mark.tourillon
+async def test_shutdown_waits_for_inflight_connection_and_closes_it(
+    tls_ctx: ssl.SSLContext,
+    telemetry: Telemetry,
+    fd_provider: FailureDetectorProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered, finish = asyncio.Event(), asyncio.Event()
+    original = _FakeEnvelopeClient.connect
+
+    async def connect(client: _FakeEnvelopeClient) -> None:
+        entered.set()
+        await finish.wait()
+        await original(client)
+
+    monkeypatch.setattr(_FakeEnvelopeClient, "connect", connect)
+    pool = PeerPool(
+        tls_ctx, _as_topologymgr(_TopologyManagerStub()), fd_provider, telemetry
+    )
+    task = asyncio.create_task(pool.acquire("peer-a"))
+    await asyncio.wait_for(entered.wait(), 1)
+    shutdown_started = asyncio.Event()
+
+    async def close_pool() -> None:
+        shutdown_started.set()
+        await pool.shutdown()
+
+    shutdown = asyncio.create_task(close_pool())
+    await asyncio.wait_for(shutdown_started.wait(), 1)
+    assert not shutdown.done()
+
+    finish.set()
+    with pytest.raises(RuntimeError, match="shut down"):
+        await task
+    await asyncio.wait_for(shutdown, 1)
+    assert _FakeEnvelopeClient.created[0].close_calls == 1
+    assert pool._connecting == {}
+
+
+@pytest.mark.tourillon
 @pytest.mark.asyncio
 async def test_acquire_reuses_existing_client_without_reconnecting(
     tls_ctx: ssl.SSLContext,
@@ -270,8 +416,131 @@ async def test_acquire_recreates_client_when_bind_changes(
     new_client = await _acquire_fake_client(pool, "peer-a")
 
     assert new_client is not old_client
+    assert _close_calls(old_client) == 0
+    await pool.release("peer-a", old_client)
     assert _close_calls(old_client) == 1
     assert new_client.bind == "127.0.0.1:5000"
+
+
+@pytest.mark.tourillon
+async def test_refresh_does_not_block_other_peers_or_old_lease_release(
+    tls_ctx: ssl.SSLContext,
+    telemetry: Telemetry,
+    fd_provider: FailureDetectorProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    topology = _TopologyManagerStub()
+    pool = PeerPool(
+        tls_ctx, _as_topologymgr(topology), fd_provider, telemetry, max_size=2
+    )
+    old = await _acquire_fake_client(pool, "peer-a")
+    other = await _acquire_fake_client(pool, "peer-b")
+    entered, finish = asyncio.Event(), asyncio.Event()
+    original = _FakeEnvelopeClient.connect
+
+    async def connect(client: _FakeEnvelopeClient) -> None:
+        if client.bind.endswith(":7000"):
+            entered.set()
+            await finish.wait()
+        await original(client)
+
+    monkeypatch.setattr(_FakeEnvelopeClient, "connect", connect)
+    topology.binds["peer-a"] = "127.0.0.1:7000"
+    refresh = asyncio.create_task(pool.acquire("peer-a"))
+
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(pool.release("peer-a", old), 1)
+        await asyncio.wait_for(pool.release("peer-b", other), 1)
+        reused = await asyncio.wait_for(pool.acquire("peer-b"), 1)
+        await pool.release("peer-b", reused)
+        assert old.close_calls == 0
+
+        finish.set()
+        new = await asyncio.wait_for(refresh, 1)
+        assert new.bind == "127.0.0.1:7000"
+        assert old.close_calls == 1
+        await pool.release("peer-a", new)
+    finally:
+        finish.set()
+        await asyncio.gather(refresh, return_exceptions=True)
+        await pool.shutdown()
+
+
+@pytest.mark.tourillon
+async def test_failed_refresh_releases_pin_and_preserves_old_connection(
+    tls_ctx: ssl.SSLContext,
+    telemetry: Telemetry,
+    fd_provider: FailureDetectorProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    topology = _TopologyManagerStub()
+    pool = PeerPool(
+        tls_ctx, _as_topologymgr(topology), fd_provider, telemetry, max_size=1
+    )
+    old = await _acquire_fake_client(pool, "peer-a")
+    original = _FakeEnvelopeClient.connect
+
+    async def connect(client: _FakeEnvelopeClient) -> None:
+        if client.bind.endswith(":7000"):
+            raise OSError("connection failed")
+        await original(client)
+
+    monkeypatch.setattr(_FakeEnvelopeClient, "connect", connect)
+    topology.binds["peer-a"] = "127.0.0.1:7000"
+
+    with pytest.raises(OSError, match="connection failed"):
+        await pool.acquire("peer-a")
+
+    assert _FakeEnvelopeClient.created[-1].close_calls == 1
+    assert old.close_calls == 0
+    topology.binds["peer-a"] = old.bind
+    same = await pool.acquire("peer-a")
+    assert same is old
+    await pool.release("peer-a", old)
+    await pool.release("peer-a", same)
+    await pool.shutdown()
+
+
+@pytest.mark.tourillon
+async def test_cancelled_refresh_releases_unleased_overflow(
+    tls_ctx: ssl.SSLContext,
+    telemetry: Telemetry,
+    fd_provider: FailureDetectorProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    topology = _TopologyManagerStub()
+    pool = PeerPool(
+        tls_ctx,
+        _as_topologymgr(topology),
+        fd_provider,
+        telemetry,
+        max_size=1,
+        max_overflow=1,
+    )
+    permanent = await pool.acquire("peer-a")
+    old = await pool.acquire("peer-b")
+    entered = asyncio.Event()
+
+    async def connect(client: _FakeEnvelopeClient) -> None:
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(_FakeEnvelopeClient, "connect", connect)
+    topology.binds["peer-b"] = "127.0.0.1:7000"
+    refresh = asyncio.create_task(pool.acquire("peer-b"))
+    await asyncio.wait_for(entered.wait(), 1)
+    await pool.release("peer-b", old)
+    refresh.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await refresh
+
+    assert old.close_calls == 1
+    assert _FakeEnvelopeClient.created[-1].close_calls == 1
+    assert "peer-b" not in pool._overflows
+    await pool.release("peer-a", permanent)
+    await pool.shutdown()
 
 
 @pytest.mark.tourillon
@@ -291,11 +560,13 @@ async def test_acquire_evicts_lru_when_max_size_is_reached(
     )
 
     old_client = await _acquire_fake_client(pool, "peer-a")
+    await pool.release("peer-a", old_client)
     new_client = await _acquire_fake_client(pool, "peer-b")
 
     assert new_client.bind == "127.0.0.1:5000"
     assert _close_calls(old_client) == 1
 
+    await pool.release("peer-b", new_client)
     again = await pool.acquire("peer-a")
     assert again.bind == "127.0.0.1:4000"
 
@@ -342,10 +613,10 @@ async def test_acquire_fails_when_pool_is_full_and_busy_without_fallback(
     await pool.acquire("peer-a")
     old_client = await _acquire_fake_client(pool, "peer-a")
 
-    new_client = await _acquire_fake_client(pool, "peer-b")
+    with pytest.raises(TimeoutError, match="pool is saturated"):
+        await _acquire_fake_client(pool, "peer-b")
 
-    assert _close_calls(old_client) == 1
-    assert new_client is not old_client
+    assert _close_calls(old_client) == 0
 
 
 @pytest.mark.tourillon
@@ -365,7 +636,7 @@ async def test_acquire_refreshes_expired_idle_client(
     )
 
     old_client = await _acquire_fake_client(pool, "peer-a")
-    await pool.release("peer-a")
+    await pool.release("peer-a", old_client)
     await asyncio.sleep(0.02)
     await pool._remove_expired()
     new_client = await _acquire_fake_client(pool, "peer-a")
@@ -395,8 +666,12 @@ async def test_acquire_applies_connection_timeout(
         tls_ctx: ssl.SSLContext,
         fd: object | None = None,
         logger: object | None = None,
+        *,
+        context: Callable[[], bytes] | None = None,
     ) -> _FakeEnvelopeClient:
-        client = _FakeEnvelopeClient(bind=bind, tls_ctx=tls_ctx, fd=fd, logger=logger)
+        client = _FakeEnvelopeClient(
+            bind=bind, tls_ctx=tls_ctx, fd=fd, logger=logger, context=context
+        )
         client.connect_delay = 0.1
         return client
 
@@ -426,8 +701,8 @@ async def test_release_and_close_all_close_clients(
     second = await _acquire_fake_client(pool, "peer-b")
 
     # overflow is closed on release when no user keeps a reference.
-    await pool.release("peer-a")
-    await pool.release("peer-b")
+    await pool.release("peer-a", first)
+    await pool.release("peer-b", second)
     assert _close_calls(first) == 0
     assert _close_calls(second) == 1
 
@@ -518,11 +793,11 @@ async def test_release_stops_detector_when_overflow_peer_is_removed(
     )
 
     await _acquire_fake_client(pool, "peer-a")
-    await _acquire_fake_client(pool, "peer-b")
+    overflow_client = await _acquire_fake_client(pool, "peer-b")
     overflow_fd = pool.failure_detector("peer-b")
     assert overflow_fd is not None
 
-    await pool.release("peer-b")
+    await pool.release("peer-b", overflow_client)
 
     assert isinstance(overflow_fd, _FakeDetector)
     assert overflow_fd.stop_calls == 1

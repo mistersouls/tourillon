@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -149,6 +151,53 @@ def test_generate_ca_use_case_refuses_overwrite_by_default(tmp_path: Path) -> No
             private_key_filename="ca-key.pem",
             overwrite=False,
         )
+
+
+@pytest.mark.tourillon
+@pytest.mark.skipif(
+    os.name == "nt", reason="POSIX permission bits are not Windows ACLs"
+)
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_ca_private_key_is_owner_only(tmp_path: Path, overwrite: bool) -> None:
+    key_path = tmp_path / "ca-key.pem"
+    if overwrite:
+        key_path.write_bytes(b"old key")
+        key_path.chmod(0o644)
+
+    result = CertIssuer(CryptographyMtlsAdapter()).ca(
+        output_dir=tmp_path,
+        common_name="ca",
+        organization="Tourillon",
+        country=None,
+        validity_days=1,
+        key_size=2048,
+        certificate_filename="ca.pem",
+        private_key_filename=key_path.name,
+        overwrite=overwrite,
+    )
+
+    assert stat.S_IMODE(result.private_key_path.stat().st_mode) & 0o077 == 0
+
+
+@pytest.mark.tourillon
+def test_generate_ca_overwrite_replaces_existing_private_key(tmp_path: Path) -> None:
+    key_path = tmp_path / "ca-key.pem"
+    key_path.write_bytes(b"old key")
+    result = CertIssuer(CryptographyMtlsAdapter()).ca(
+        output_dir=tmp_path,
+        common_name="ca",
+        organization="Tourillon",
+        country=None,
+        validity_days=1,
+        key_size=2048,
+        certificate_filename="ca.pem",
+        private_key_filename=key_path.name,
+        overwrite=True,
+    )
+
+    assert result.private_key_path.read_bytes().startswith(
+        b"-----BEGIN PRIVATE KEY-----"
+    )
 
 
 @pytest.mark.tourillon

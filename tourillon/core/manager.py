@@ -25,16 +25,18 @@ from tourillon.core.log import logger
 from tourillon.core.models.clock import HLCClock
 from tourillon.core.partition.partitioner import Partitioner
 from tourillon.core.partition.placement import SimplePlacementStrategy
+from tourillon.core.peer.caller import Caller
 from tourillon.core.peer.pool import PeerPool
 from tourillon.core.ports import Telemetry, TelemetryProvider
 from tourillon.core.ports.storage import StorageProvider
 from tourillon.core.probe.detector import FailureDetectorProvider
+from tourillon.core.services.ae import AeService
 from tourillon.core.services.gossip import GossipService
 from tourillon.core.services.inspector import NodeInspector
 from tourillon.core.services.lifecycle import NodeLifecycle
-from tourillon.core.services.store import StoreService
-from tourillon.core.services.transfer import TransferService
+from tourillon.core.services.storage import StorageService
 from tourillon.core.spaces.hashspace import HashSpace
+from tourillon.core.storage.local import LocalStore
 from tourillon.core.transports.dispatcher import Dispatcher
 from tourlib.models.inspect import NodeInfo, NodeInspectRequest
 from tourlib.port import Persistence, Serializer
@@ -67,6 +69,11 @@ class Manager:
         self._gossip_stats = GossipStats()
         self._storage = storage_provider.create(config.storage)
         self._telemetry = telemetry_provider.create(config.telemetry)
+        self._local_store = LocalStore(
+            storage=self._storage,
+            partitioner=self._partitioner,
+            telemetry=self._telemetry,
+        )
         self._clock = HLCClock(node_id=self._config.node.id)
         self._fd_provider = FailureDetectorProvider(serializer=serializer)
         self._peer_pool = PeerPool(
@@ -85,17 +92,14 @@ class Manager:
             partitioner=self._partitioner,
             peer_pool=self._peer_pool,
         )
-        self._store = StoreService(
-            node_id=config.node.id,
-            storage=self._storage,
+        self._inspector = NodeInspector(
+            node_id=self._config.node.id,
+            stats=self._gossip_stats,
             partitioner=self._partitioner,
-            placement_strategy=self._placement_strategy,
-            clock=self._clock,
-            serializer=serializer,
+            topologymgr=self._topologymgr,
             peer_pool=self._peer_pool,
-            read_repair=config.placement.read_repair,
-            repair=config.placement.repair,
         )
+        self._serializer = serializer
         self._lifecycle = NodeLifecycle(
             config=config,
             peer_dispatcher=peer_dispatcher,
@@ -108,27 +112,29 @@ class Manager:
             gossip_stats=self._gossip_stats,
             partitioner=self._partitioner,
             topologymgr=self._topologymgr,
-            storage=self._storage,
+            local_store=self._local_store,
             telemetry=self._telemetry,
-        )
-        self._inspector = NodeInspector(
-            node_id=self._config.node.id,
-            stats=self._gossip_stats,
-            partitioner=self._partitioner,
-            topologymgr=self._topologymgr,
-            peer_pool=self._peer_pool,
         )
         self._gossip = GossipService(
             node_id=self._config.node.id,
             topologymgr=self._topologymgr,
+            relay=self._lifecycle.relay_gossip,
         )
-        self._transfer = TransferService(
-            topologymgr=self._topologymgr,
-            serializer=serializer,
-            storage=self._storage,
-            partitioner=self._partitioner,
+        self._store = StorageService(
+            node_id=config.node.id,
+            store=self._local_store,
+            ae_queue=self._lifecycle.ae_reconciler.queue,
+            placement=self._placement_strategy,
+            caller=Caller(self._peer_pool, serializer),
+            clock=self._clock,
+            repair_concurrency=config.placement.repair.concurrency,
         )
-        self._serializer = serializer
+        self._ae = AeService(
+            local_store=self._local_store,
+            tracker=self._lifecycle.ae_reconciler.tracker,
+            gate=self._lifecycle.ae_reconciler.gate,
+            concurrency=4,
+        )
 
     @property
     def node_id(self) -> str:
@@ -151,19 +157,19 @@ class Manager:
         return self._gossip
 
     @property
-    def transfer(self) -> TransferService:
-        """Get the transfer service."""
-        return self._transfer
-
-    @property
     def telemetry(self) -> Telemetry:
         """Get the manager-owned telemetry instance."""
         return self._telemetry
 
     @property
-    def store(self) -> StoreService:
-        """Get the store service."""
+    def store(self) -> StorageService:
+        """Get the storage service."""
         return self._store
+
+    @property
+    def ae(self) -> AeService:
+        """Get the AE service."""
+        return self._ae
 
     async def start(self, seeds: list[str] | None = None) -> None:
         """Start the Tourillon daemon.
@@ -174,7 +180,7 @@ class Manager:
         if seeds:
             logger.debug("Startup seeds override provided: %s", seeds)
         try:
-            latest = await self._storage.latest_hlc(self._partitioner.total_groups)
+            ts = await self._local_store.timestamp()
         except Exception:
             logger.exception(
                 "Failed to load latest HLC from storage for node '%s'", self.node_id
@@ -183,11 +189,11 @@ class Manager:
         logger.info(
             "Latest persisted HLC for node '%s': wall_ms=%s counter=%s source_node=%s",
             self.node_id,
-            latest.wall_ms,
-            latest.counter,
-            latest.node_id,
+            ts.wall_ms,
+            ts.counter,
+            ts.node_id,
         )
-        self._clock.restore(latest.wall_ms, latest.counter)
+        self._clock.restore(ts.wall_ms, ts.counter)
         await self._lifecycle.start(seeds=seeds)
         logger.info("Manager started for node '%s'", self.node_id)
 
@@ -197,7 +203,7 @@ class Manager:
             self._lifecycle.stop,
             # Detached replications must settle while the peer pool and the
             # storage they depend on are still open.
-            self._store.close,
+            self._store.wait_complete,
             self._peer_pool.shutdown,
             self._storage.close,
             self._telemetry.close,
@@ -218,7 +224,10 @@ class Manager:
         stop_requested = asyncio.Event()
         self._install_signal_handlers(stop_requested)
         try:
-            await self.start(seeds=seeds)
+            started = await self._start_or_stop(stop_requested, seeds)
+            if not started:
+                return
+
             logger.info("Node '%s' is serving forever", self.node_id)
             try:
                 await stop_requested.wait()
@@ -228,6 +237,28 @@ class Manager:
                 )
         finally:
             await self.stop()
+
+    async def _start_or_stop(
+        self, stop_requested: asyncio.Event, seeds: list[str] | None
+    ) -> bool:
+        start = asyncio.create_task(self.start(seeds=seeds), name="node-start")
+        stop = asyncio.create_task(stop_requested.wait(), name="node-start-stop")
+
+        try:
+            done, _ = await asyncio.wait(
+                (start, stop), return_when=asyncio.FIRST_COMPLETED
+            )
+            if start in done:
+                await start
+                return True
+
+            return False
+        finally:
+            for task in (start, stop):
+                if not task.done():
+                    task.cancel()
+
+            await asyncio.gather(start, stop, return_exceptions=True)
 
     @staticmethod
     def _install_signal_handlers(event: asyncio.Event) -> None:
@@ -242,3 +273,6 @@ class Manager:
 
     async def join(self, seeds: list[str] | None = None) -> None:
         await self._lifecycle.join(seeds=seeds)
+
+    async def drain(self) -> None:
+        await self._lifecycle.drain()

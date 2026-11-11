@@ -18,7 +18,7 @@ from typing import Any
 from tourclient.core import Transport
 from tourlib import Serializer
 from tourlib.exceptions import ResponseError
-from tourlib.models.node import JoinRequest, JoinResponse
+from tourlib.models.node import DrainRequest, DrainResponse, JoinRequest, JoinResponse
 
 
 class NodeService:
@@ -31,11 +31,29 @@ class NodeService:
         self._serializer = serializer
 
     async def join(self, req: JoinRequest) -> JoinResponse:
-        req = req or JoinRequest()
         response = await self._transport.request(kind="node.join", document=req)
+        if response.kind not in ("node.join.accept", "node.join.reject"):
+            raise ResponseError(f"Unexpected node join response kind: {response.kind}")
+
         data: Mapping[str, Any] = self._serializer.decode(response.payload)
-        if response.kind == "node.join.accept":
-            return JoinResponse(**data, success=True)
-        if response.kind == "node.join.reject":
-            return JoinResponse(message=data.get("message", ""), success=False)
-        raise ResponseError(f"Unexpected node join response kind: {response.kind}")
+        if not isinstance(data, Mapping) or not isinstance(data.get("message"), str):
+            raise ResponseError("Invalid node join response")
+
+        return JoinResponse(
+            success=response.kind == "node.join.accept", message=data["message"]
+        )
+
+    async def drain(self) -> DrainResponse:
+        response = await self._transport.request(
+            kind="node.drain", document=DrainRequest()
+        )
+        if response.kind not in ("node.drain.accept", "node.drain.reject"):
+            raise ResponseError(f"Unexpected node drain response kind: {response.kind}")
+
+        data = self._serializer.decode(response.payload)
+        if not isinstance(data, Mapping) or not isinstance(data.get("message"), str):
+            raise ResponseError("Invalid node drain response")
+
+        return DrainResponse(
+            success=response.kind == "node.drain.accept", message=data["message"]
+        )

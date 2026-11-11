@@ -14,7 +14,6 @@
 
 import asyncio
 import contextlib
-import hashlib
 import math
 import random
 import uuid
@@ -24,7 +23,7 @@ from functools import partial
 from typing import Any
 
 from tourillon.core.gossip.topology import TopologyManager
-from tourillon.core.log import logger
+from tourillon.core.log import describe, logger
 from tourillon.core.models.config import GossipConfig
 from tourillon.core.models.member import Member, MemberPhase
 from tourillon.core.peer.pool import PeerPool
@@ -34,6 +33,10 @@ from tourlib.constant import PROTOCOL_VERSION
 from tourlib.envelope import Envelope
 from tourlib.exceptions import EnvelopeError
 from tourlib.transport import EnvelopeClient
+
+# Failures of one exchange with one peer: a refused or malformed answer, a
+# lost connection or a timeout. They are reported, never propagated.
+_PEER_ERRORS = (EnvelopeError, ValidationError, OSError, TimeoutError)
 
 
 @dataclass
@@ -87,10 +90,20 @@ class Gossiper:
     All member state is delegated to TopologyManager. Internal state is limited
     to hot_queue and the node's own epoch counter (from NodeState.epoch at startup).
 
+    Every push carries a ``hop_limit``. A responder that accepts at least one
+    newer member forwards it through :meth:`relay` with ``hop_limit - 1`` to a
+    fresh random fan-out that excludes the sender, so an announcement reaches
+    nodes several hops away without waiting for the slower AE loop.
+
+    Peer clients are always borrowed through ``PeerPool.lease`` so every
+    exchange releases its connection reference, even on failure.
+
     stop() drains the hot_queue before cancelling both loops, guaranteeing that
     any announce() call made before stop() — including critical FAILED
     announcements — is fully sent before the engine terminates.
     """
+
+    _MAX_PENDING_RELAYS = 64
 
     def __init__(
         self,
@@ -113,6 +126,7 @@ class Gossiper:
         self._hot_task: asyncio.Task | None = None
         self._ae_task: asyncio.Task | None = None
         self._hot_queue: asyncio.Queue[Member] = asyncio.Queue()
+        self._relay_tasks: set[asyncio.Task[None]] = set()
         self._update_hot_queue_size_metric()
 
     async def start(self) -> None:
@@ -181,6 +195,7 @@ class Gossiper:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
 
+        await self._cancel_relays()
         self._hot_task = None
         self._ae_task = None
         self._update_hot_queue_size_metric()
@@ -223,6 +238,15 @@ class Gossiper:
             for task in (self._hot_task, self._ae_task)
         )
 
+    async def _cancel_relays(self) -> None:
+        relays = list(self._relay_tasks)
+
+        for task in relays:
+            task.cancel()
+
+        await asyncio.gather(*relays, return_exceptions=True)
+        self._relay_tasks.clear()
+
     def _on_loop_done(self, loop_name: str, task: asyncio.Task) -> None:
         if task.cancelled():
             return
@@ -252,18 +276,10 @@ class Gossiper:
     def _unix_now() -> int:
         return int(datetime.now(UTC).timestamp())
 
-    @staticmethod
-    def _stable_peer_id_value(peer_node_id: str) -> int:
-        digest = hashlib.blake2b(peer_node_id.encode("utf-8"), digest_size=8).digest()
-        return int.from_bytes(digest, byteorder="big", signed=False)
-
     def _update_hot_queue_size_metric(self) -> None:
         self._telemetry.gossip_hot_queue_size.set(self._hot_queue.qsize())
 
-    def _set_last_ae_metrics(self, peer_node_id: str) -> None:
-        self._telemetry.gossip_last_ae_peer.set(
-            self._stable_peer_id_value(peer_node_id)
-        )
+    def _set_last_ae_metrics(self) -> None:
         self._telemetry.gossip_last_ae_at.set(self._unix_now())
 
     def _build_envelope(
@@ -312,8 +328,61 @@ class Gossiper:
         ]
         return eligible
 
-    async def _push_member(self, member: Member) -> None:
-        eligible = await self._eligible_members()
+    def relay(self, members: list[Member], hop_limit: int, sender: str) -> None:
+        """Forward freshly accepted members one more gossip hop.
+
+        Called by the ``gossip.push`` responder for the members it actually
+        applied. ``hop_limit`` is the budget *remaining* for the forwarded
+        push (the caller already decremented it); a budget of zero ends the
+        epidemic. Relays run as background tasks so the responder never waits
+        on outbound pushes, and the number of in-flight relays is bounded so a
+        burst of membership changes cannot fan out without limit. A member is
+        only re-forwarded when it was newer than the local view, so duplicate
+        pushes die out on their own even before the hop budget is spent.
+        """
+        if hop_limit < 1 or not members or not self._is_running():
+            return
+
+        if len(self._relay_tasks) >= self._MAX_PENDING_RELAYS:
+            logger.debug(
+                "gossip.relay dropped; too many pending relays node_id=%s",
+                self._node_id,
+            )
+            return
+
+        task = asyncio.get_running_loop().create_task(
+            self._relay(list(members), hop_limit, sender),
+            name=f"gossip-relay-{self._node_id}",
+        )
+
+        self._relay_tasks.add(task)
+        task.add_done_callback(self._relay_done)
+
+    def _relay_done(self, task: asyncio.Task[None]) -> None:
+        self._relay_tasks.discard(task)
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            logger.warning(
+                "gossip.relay failed node_id=%s error=%s", self._node_id, exc
+            )
+
+    async def _relay(self, members: list[Member], hop_limit: int, sender: str) -> None:
+        excluded = {sender, *(member.node_id for member in members)}
+        for member in members:
+            await self._push_member(member, hop_limit=hop_limit, excluded=excluded)
+
+    async def _push_member(
+        self,
+        member: Member,
+        *,
+        hop_limit: int | None = None,
+        excluded: set[str] | None = None,
+    ) -> None:
+        eligible = [
+            peer
+            for peer in await self._eligible_members()
+            if not excluded or peer.node_id not in excluded
+        ]
+
         if not eligible:
             logger.debug(
                 "gossip._push_member no eligible peers node_id=%s member=%s",
@@ -325,27 +394,35 @@ class Gossiper:
         n = len(eligible)
         k = min(math.ceil(math.log2(n + 1)) + 1, self._config.max_fan_out)
         targets = random.sample(eligible, min(k, n))
+        budget = self._config.hop_limit if hop_limit is None else hop_limit
 
         await asyncio.gather(
-            *(self._send_push(member, target) for target in targets),
-            return_exceptions=True,
+            *(self._send_push(member, target, budget) for target in targets),
         )
 
-    async def _send_push(self, member: Member, target: Member) -> None:
+    async def _send_push(
+        self, member: Member, target: Member, hop_limit: int | None = None
+    ) -> None:
         self._telemetry.gossip_push_attempt_total.add()
         with self._telemetry.start_span(
             "gossip.push",
             attributes={"target": target.node_id, "member": member.node_id},
         ) as span:
             try:
-                client = await self._peer_pool.acquire(target.node_id)
                 payload = {
                     "sender": self._node_id,
-                    "hop_limit": self._config.hop_limit,
+                    "hop_limit": (
+                        self._config.hop_limit if hop_limit is None else hop_limit
+                    ),
                     "members": [member.to_dict()],
                 }
                 envelope = self._build_envelope("gossip.push", payload)
-                resp = await client.request(envelope)
+
+                async with self._peer_pool.lease(
+                    target.node_id, priority=True
+                ) as client:
+                    resp = await client.request(envelope)
+
                 if resp.kind == "gossip.error":
                     self._telemetry.gossip_push_error_total.add()
                     span.set_attribute("response.kind", resp.kind)
@@ -361,15 +438,15 @@ class Gossiper:
                             target.node_id,
                         )
                         return
-            except (EnvelopeError, ValidationError) as exc:
+            except (*_PEER_ERRORS, RuntimeError) as exc:
                 self._telemetry.gossip_push_error_total.add()
                 span.record_exception(exc)
-                span.set_status_error(str(exc))
+                span.set_status_error(describe(exc))
                 logger.warning(
-                    "gossip._send_push failed node_id=%s target=%s error=%s",
+                    "gossip.push failed node_id=%s target=%s error=%s",
                     self._node_id,
                     target.node_id,
-                    exc,
+                    describe(exc),
                 )
 
     async def _handle_push_error(self, envelope: Envelope, target: Member) -> None:
@@ -382,7 +459,6 @@ class Gossiper:
                 target.node_id,
                 error_msg,
             )
-            code = data.get("code", "")
         except Exception as exc:
             logger.warning(
                 "gossip.push rejected by peer node_id=%s target=%s cid=%.8s "
@@ -391,17 +467,6 @@ class Gossiper:
                 target.node_id,
                 envelope.correlation_id,
                 exc,
-            )
-            code = ""
-
-        if code == "todo: critical error should trigger stopping program":
-            # not implemented yet
-            logger.critical(
-                "gossip.push critical error received; stopping "
-                "node_id=%s target=%s cid=%.8s",
-                self._node_id,
-                target.node_id,
-                envelope.correlation_id,
             )
 
     async def _run_ae_cycle(self) -> None:
@@ -424,48 +489,55 @@ class Gossiper:
             attributes={"peer": peer.node_id},
         ) as span:
             try:
-                client = await self._peer_pool.acquire(peer.node_id)
-                fingerprint = await self._topologymgr.member_fingerprint()
-                topology = await self._topologymgr.snapshot()
-                payload = {
-                    "sender": self._node_id,
-                    "fingerprint": fingerprint,
-                    "count": len(topology.registry),
-                }
-                ping = self._build_envelope("gossip.ping", payload)
-                pong = await client.request(ping)
-                if pong.kind != "gossip.pong":
-                    return
-
-                pong_data: dict[str, Any] = self._serializer.decode(pong.payload)
-                self._stats.last_ae_peer = peer.node_id
-                self._stats.last_ae_at = self._utc_now()
-                self._set_last_ae_metrics(peer.node_id)
-
-                same = pong_data.get("same", True)
-                logger.debug(
-                    "gossip.ping result node_id=%s peer=%s same=%s fingerprint=%.8s",
-                    self._node_id,
-                    peer.node_id,
-                    same,
-                    fingerprint,
-                )
-
-                if same:
-                    return
-
-                self._stats.ae_diverged += 1
-                self._telemetry.gossip_ae_diverged.add()
-                await self._ae_digest_delta(peer, client)
-            except (EnvelopeError, ValidationError) as exc:
+                async with self._peer_pool.lease(peer.node_id, priority=True) as client:
+                    await self._ae_exchange(peer, client)
+            except _PEER_ERRORS as exc:
                 span.record_exception(exc)
-                span.set_status_error(str(exc))
+                span.set_status_error(describe(exc))
                 logger.warning(
                     "gossip.ping failed node_id=%s peer=%s error=%s",
                     self._node_id,
                     peer.node_id,
-                    exc,
+                    describe(exc),
                 )
+
+    async def _ae_exchange(self, peer: Member, client: EnvelopeClient) -> None:
+        fingerprint = await self._topologymgr.member_fingerprint()
+        topology = await self._topologymgr.snapshot()
+
+        payload = {
+            "sender": self._node_id,
+            "fingerprint": fingerprint,
+            "count": len(topology.registry),
+        }
+
+        ping = self._build_envelope("gossip.ping", payload)
+        pong = await client.request(ping)
+
+        if pong.kind != "gossip.pong":
+            return
+
+        pong_data: dict[str, Any] = self._serializer.decode(pong.payload)
+        self._stats.last_ae_peer = peer.node_id
+        self._stats.last_ae_at = self._utc_now()
+        self._set_last_ae_metrics()
+
+        same = pong_data.get("same", True)
+
+        logger.debug(
+            "gossip.ping result node_id=%s peer=%s same=%s fingerprint=%.8s",
+            self._node_id,
+            peer.node_id,
+            same,
+            fingerprint,
+        )
+
+        if same:
+            return
+
+        self._stats.ae_diverged += 1
+        self._telemetry.gossip_ae_diverged.add()
+        await self._ae_digest_delta(peer, client)
 
     async def _ae_digest_delta(self, peer: Member, client: EnvelopeClient) -> None:
         """
@@ -569,10 +641,16 @@ class Gossiper:
         try:
             data: dict[str, Any] = self._serializer.decode(delta.payload)
             members: list[Member] = []
-            for m in data.get("members", []):
-                # need to check some conditions
+            raw_members = data.get("members", [])
+            if not isinstance(raw_members, list):
+                raise ValidationError("members must be a list")
+
+            for m in raw_members:
+                if not isinstance(m, dict):
+                    raise ValidationError("member must be a table")
                 member = Member.from_dict(m)
                 members.append(member)
+
             await self._topologymgr.merge_registry(members)
         except (EnvelopeError, ValidationError) as exc:
             logger.warning(

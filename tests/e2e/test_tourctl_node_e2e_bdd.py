@@ -51,6 +51,7 @@ def node_command_context(tmp_path: Path) -> dict[str, object]:
         "tourctl_cli": tourctl_cli,
         "result": None,
         "node_process": None,
+        "node_log": None,
         "node_id": None,
         "peer_port": None,
         "tourconf_path": None,
@@ -65,6 +66,9 @@ def node_command_context(tmp_path: Path) -> dict[str, object]:
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=TERMINATION_TIMEOUT_SECONDS)
+    log = context["node_log"]
+    if log is not None:
+        log.close()
 
 
 @scenario(
@@ -91,9 +95,9 @@ def test_tourillon_start_and_tourctl_node_inspect_success_e2e() -> None:
 
 @scenario(
     "features/tourillon_tourctl_node.feature",
-    "Start a node with tourillon and trigger join with tourctl",
+    "A ready node rejects a repeated join",
 )
-def test_tourillon_start_and_tourctl_node_join_success_e2e() -> None:
+def test_tourillon_ready_node_rejects_join_e2e() -> None:
     pass
 
 
@@ -217,10 +221,14 @@ def given_running_node_for_node_commands(
     assert isinstance(node_config_path, Path)
     assert isinstance(peer_port, int)
 
+    output_dir = node_command_context["output_dir"]
+    assert isinstance(output_dir, Path)
+    log = (output_dir / "node.log").open("w", encoding="utf-8")
+    node_command_context["node_log"] = log
     process = subprocess.Popen(
         [tourillon_cli, "node", "start", str(node_config_path)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=log,
+        stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
     )
@@ -229,9 +237,9 @@ def given_running_node_for_node_commands(
     deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
         if process.poll() is not None:
-            stderr = ""
-            if process.stderr is not None:
-                stderr = process.stderr.read()
+            stderr = (output_dir / "node.log").read_text(
+                encoding="utf-8", errors="replace"
+            )
             raise AssertionError(
                 f"tourillon node exited before node commands: {stderr}"
             )
@@ -354,17 +362,9 @@ def then_node_inspect_output_has_node_id(
     assert "Notes" in output
 
 
-@then("the node join command exits with zero code")
-def then_node_join_succeeds(node_command_context: dict[str, object]) -> None:
+@then("the node join command rejects the ready node")
+def then_node_join_rejected(node_command_context: dict[str, object]) -> None:
     result = node_command_context["result"]
     assert isinstance(result, subprocess.CompletedProcess)
-    assert result.returncode == 0
-
-
-@then("the node join output confirms the operation was triggered")
-def then_node_join_output_reports_triggered(
-    node_command_context: dict[str, object],
-) -> None:
-    result = node_command_context["result"]
-    assert isinstance(result, subprocess.CompletedProcess)
-    assert "join operation is successful triggered" in result.stdout.lower()
+    assert result.returncode != 0
+    assert "Cannot join node in phase 'ready'" in result.stderr

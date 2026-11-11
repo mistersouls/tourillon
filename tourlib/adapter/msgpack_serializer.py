@@ -33,6 +33,22 @@ def _default(obj: Any) -> Any:
     return obj
 
 
+def _reject_extension(code: int, data: bytes) -> Any:
+    raise ValueError(f"unsupported msgpack extension: {code}")
+
+
+def _reject_timestamps(value: Any) -> None:
+    if isinstance(value, msgpack.Timestamp):
+        raise ValueError("unsupported msgpack timestamp extension")
+
+    if isinstance(value, list):
+        for item in value:
+            _reject_timestamps(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _reject_timestamps(item)
+
+
 class MsgPackSerializer:
     """MsgPack serializer adapter used for envelope payload documents."""
 
@@ -48,7 +64,9 @@ class MsgPackSerializer:
     @staticmethod
     def decode(payload: bytes) -> Any:
         try:
-            return msgpack.unpackb(payload, raw=False)
+            document = msgpack.unpackb(payload, raw=False, ext_hook=_reject_extension)
+            _reject_timestamps(document)
+            return document
         except (
             TypeError,
             ValueError,

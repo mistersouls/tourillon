@@ -894,7 +894,7 @@ def test_tourillon_config_rejects_invalid_gossip_and_transport_pool_values() -> 
 
     with pytest.raises(
         ValidationError,
-        match="placement.replication_factor must be an integer >= 1",
+        match=r"placement.replication_factor must be an integer in \[1, 255\]",
     ):
         TourillonConfig.from_document(
             {
@@ -902,6 +902,17 @@ def test_tourillon_config_rejects_invalid_gossip_and_transport_pool_values() -> 
                 "placement": {"replication_factor": 0},
             }
         )
+
+
+@pytest.mark.tourillon
+def test_placement_replication_factor_has_a_storable_upper_bound() -> None:
+    assert (
+        PlacementConfig.from_document({"replication_factor": 255}).replication_factor
+        == 255
+    )
+
+    with pytest.raises(ValidationError, match="placement.replication_factor"):
+        PlacementConfig.from_document({"replication_factor": 256})
 
 
 @pytest.mark.tourillon
@@ -1045,6 +1056,26 @@ async def test_node_config_generate_rejects_data_dir_that_is_an_existing_file(
             key_size=2048,
             overwrite=False,
         )
+
+
+@pytest.mark.tourillon
+@pytest.mark.parametrize(
+    ("config_type", "field"),
+    [
+        (GossipConfig, "max_fan_out"),
+        (GossipConfig, "hop_limit"),
+        (GossipConfig, "ae_interval"),
+        (GossipConfig, "stop_drain_timeout"),
+        (TransportPoolConfig, "min_size"),
+        (TransportPoolConfig, "max_size"),
+        (TransportPoolConfig, "max_overflow"),
+        (TransportPoolConfig, "idle_ttl"),
+        (PlacementConfig, "replication_factor"),
+    ],
+)
+def test_numeric_config_fields_reject_booleans(config_type, field: str) -> None:
+    with pytest.raises(ValueError):
+        config_type.from_document({field: True})
 
 
 @pytest.mark.tourillon

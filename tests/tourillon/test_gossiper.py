@@ -15,7 +15,7 @@
 import asyncio
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import cast
 
@@ -265,6 +265,13 @@ class _FakePool:
             raise self._error
         assert self._client is not None
         return self._client
+
+    @asynccontextmanager
+    async def lease(
+        self, node_id: str, *, priority: bool = False
+    ) -> AsyncIterator[_FakeClient]:
+        assert priority
+        yield await self.acquire(node_id)
 
 
 def _member(
@@ -520,10 +527,14 @@ async def test_gossiper_push_member_and_send_push_paths_cover_success_and_errors
         telemetry=cast(Telemetry, cast(object, telemetry)),
     )
     await error_engine._send_push(_member("node-x", epoch=5), _member("node-b"))
+    error_pool._error = RuntimeError("pool unavailable")
+    with caplog.at_level("WARNING"):
+        await error_engine._send_push(_member("node-x", epoch=6), _member("node-b"))
 
-    assert telemetry.gossip_push_attempt_total.total >= 4
-    assert telemetry.gossip_push_error_total.total >= 3
+    assert telemetry.gossip_push_attempt_total.total >= 5
+    assert telemetry.gossip_push_error_total.total >= 4
     assert "cid=" in caplog.text
+    assert "pool unavailable" in caplog.text
 
 
 @pytest.mark.tourillon
@@ -569,7 +580,7 @@ async def test_gossiper_ae_cycle_ping_pong_and_digest_delta_paths(
     assert snapshot.registry.get("node-c") is not None
     assert telemetry.gossip_ae_cycle_total.total == 1
     assert telemetry.gossip_ae_diverged.total == 1
-    assert telemetry.gossip_last_ae_peer.value > 0
+    assert engine._stats.last_ae_peer == "node-b"
     assert telemetry.gossip_last_ae_at.value > 0
 
     ae_error = Envelope(

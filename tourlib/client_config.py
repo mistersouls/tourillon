@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from tourlib.exceptions import UnknownContextError
 from tourlib.validation import require_named_table, require_str
 
 
@@ -194,7 +195,10 @@ class ClientConfig:
 
     def context(self, name: str | None = None) -> ClientContext:
         resolved = self.current_context if name is None else name
-        return self.contexts[resolved]
+        try:
+            return self.contexts[resolved]
+        except KeyError as exc:
+            raise UnknownContextError(resolved) from exc
 
     def cluster(self, name: str | None = None) -> ClientCluster:
         context = self.context(name)

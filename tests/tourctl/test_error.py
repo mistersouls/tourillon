@@ -19,7 +19,7 @@ import pytest
 from tourclient.exception import UnknownServiceError
 from tourctl.core.error import handle_error
 from tourlib import ValidationError
-from tourlib.exceptions import ProtocolError, ResponseError
+from tourlib.exceptions import ProtocolError, ResponseError, UnknownContextError
 
 
 @pytest.mark.tourctl
@@ -31,8 +31,9 @@ from tourlib.exceptions import ProtocolError, ResponseError
             None,
             "Unable to load the Tourillon client config",
         ),
-        (KeyError("clusters.default"), None, "Missing client configuration entry"),
-        (KeyError("prod"), "prod", "Unknown client context 'prod'"),
+        (KeyError("clusters.default"), None, "Missing expected entry"),
+        (UnknownContextError("prod"), "prod", "Unknown client context 'prod'"),
+        (KeyError("prod"), "prod", "Missing expected entry"),
         (ValidationError("bad"), None, "Invalid Tourillon client configuration"),
         (ValueError("bad"), None, "Invalid Tourillon client configuration"),
         (
@@ -40,6 +41,12 @@ from tourlib.exceptions import ProtocolError, ResponseError
             None,
             "TLS setup or handshake failed while contacting the Tourillon node",
         ),
+        (
+            ssl.SSLCertVerificationError("untrusted"),
+            None,
+            "TLS setup or handshake failed while contacting the Tourillon node",
+        ),
+        (TimeoutError(), None, "Request failed: request timed out"),
         (ConnectionRefusedError("nope"), None, "Tourillon node refused the connection"),
         (OSError("network down"), None, "Unable to reach the Tourillon node"),
         (ProtocolError("bad frame"), None, "returned an invalid response"),

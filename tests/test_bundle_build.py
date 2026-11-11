@@ -259,7 +259,7 @@ def test_workspace_products_inherit_shared_runtime_dependencies():
         "tomli-w>=1.2",
     }
     assert "tourlib" in dependencies("tourillon/pyproject.toml")
-    assert dependencies("tourctl/pyproject.toml") == ["tourlib"]
+    assert dependencies("tourctl/pyproject.toml") == ["tourclient", "tourlib"]
     assert dependencies("pyproject.toml") == []
 
     with (project_root / "tourillon" / "pyproject.toml").open("rb") as project_file:

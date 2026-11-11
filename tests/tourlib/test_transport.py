@@ -125,6 +125,50 @@ async def test_send_raises_runtime_error_when_writer_is_none() -> None:
 
 
 @pytest.mark.tourlib
+async def test_connect_times_out_when_handshake_never_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _make_client()
+
+    async def stalled_connection(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr("tourlib.transport.ENVELOPE_CONNECTION_TIMEOUT", 0.01)
+    monkeypatch.setattr("tourlib.transport.asyncio.open_connection", stalled_connection)
+    with pytest.raises(TimeoutError):
+        await client.connect()
+    assert not client.is_connected
+
+
+@pytest.mark.tourlib
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_blocked_send_obeys_request_timeout_and_releases_lock(
+    monkeypatch: pytest.MonkeyPatch, streaming: bool
+) -> None:
+    client = _make_client()
+
+    class BlockedWriter(_FakeWriter):
+        async def drain(self) -> None:
+            await asyncio.Event().wait()
+
+    async def connected() -> None:
+        return None
+
+    monkeypatch.setattr(client, "connect", connected)
+    client._writer = cast(asyncio.StreamWriter, cast(object, BlockedWriter()))
+    envelope = _rpc_envelope()
+    with pytest.raises(ResponseTimeoutError):
+        if streaming:
+            await anext(client.stream(envelope, timeout=0.01))
+        else:
+            await client.request(envelope, timeout=0.01)
+
+    assert not client._write_lock.locked()
+    assert envelope.correlation_id.bytes not in client._pending
+    assert envelope.correlation_id.bytes not in client._streams
+
+
+@pytest.mark.tourlib
 @pytest.mark.asyncio
 async def test_send_calls_connect_and_send_on_fnf_envelope(
     monkeypatch: pytest.MonkeyPatch,

@@ -18,7 +18,6 @@ import ssl
 from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -35,16 +34,15 @@ from tourillon.core.config import (
 )
 from tourillon.core.exceptions import BootstrapError
 from tourillon.core.gossip.gossiper import GossipStats
+from tourillon.core.gossip.registry import MemberRegistry
 from tourillon.core.gossip.topology import TopologyManager
 from tourillon.core.models.member import Member, MemberPhase
 from tourillon.core.models.state import NodeState
 from tourillon.core.partition.partitioner import Partitioner
 from tourillon.core.peer.pool import PeerPool
 from tourillon.core.probe.detector import FailureDetectorProvider
-from tourillon.core.services.lifecycle import NodeLifecycle
+from tourillon.core.services.lifecycle import DRAIN_SEED_LIMIT, NodeLifecycle
 from tourillon.core.spaces.hashspace import HashSpace
-from tourillon.core.spaces.ring import Ring
-from tourillon.core.spaces.vnode import VNode
 from tourillon.core.telemetry import build_noop_telemetry
 from tourillon.core.transports.dispatcher import Dispatcher
 from tourlib.adapter import MsgPackSerializer
@@ -171,7 +169,7 @@ def _build_lifecycle(
         peer_pool=peer_pool,
         topologymgr=topologymgr,
         partitioner=Partitioner(hashspace=HashSpace(bits=128), pshift=17, gshift=5),
-        storage=_StorageStub(),  # type: ignore[arg-type]
+        local_store=_StorageStub(),  # type: ignore[arg-type]
         gossip_stats=GossipStats(),
         telemetry=build_noop_telemetry(),
     )
@@ -323,6 +321,76 @@ async def test_join_raises_when_no_seeds_configured(tmp_path: Path) -> None:
 
     with pytest.raises(JoinError, match="No seed peers provided"):
         await lifecycle.join()
+
+
+@pytest.mark.tourillon
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["joining", "ready", "paused", "draining"])
+async def test_join_rejects_active_node_without_changing_state(
+    tmp_path: Path, phase: str
+) -> None:
+    from tourillon.core.exceptions import JoinError
+
+    document = {
+        "node": {
+            "node_id": "node-a",
+            "phase": phase,
+            "epoch": 1,
+            "tokens": ["0x1"],
+        }
+    }
+    persistence = _DocumentStatePersistence(document)
+    lifecycle = _build_lifecycle(
+        config=_build_config(tmp_path, node_id="node-a"),
+        persistence=persistence,
+    )
+
+    with pytest.raises(JoinError, match="Cannot join node in phase"):
+        await lifecycle.join(["seed:9000"])
+
+    assert await persistence.load(tmp_path) == document
+    assert not lifecycle.is_joining()
+
+
+@pytest.mark.tourillon
+def test_drain_seeds_include_ring_peers_and_exclude_self(tmp_path: Path) -> None:
+    lifecycle = _build_lifecycle(
+        config=_build_config(tmp_path, node_id="node-a"),
+        persistence=_DocumentStatePersistence({"node": {"node_id": "node-a"}}),
+    )
+    state = NodeState(node_id="node-a", seeds=("127.0.0.1:7001", "seed:9000"))
+    registry = MemberRegistry(
+        {
+            "node-a": Member("node-a", "127.0.0.1:7001", 1, MemberPhase.READY, ("1",)),
+            "node-b": Member("node-b", "peer:7001", 1, MemberPhase.READY, ("2",)),
+            "node-c": Member("node-c", "idle:7001", 1, MemberPhase.IDLE, ()),
+        }
+    )
+
+    assert lifecycle._drain_seeds(state, registry) == ["peer:7001", "seed:9000"]
+
+
+@pytest.mark.tourillon
+def test_drain_seeds_are_bounded_and_prefer_ready_peers(tmp_path: Path) -> None:
+    lifecycle = _build_lifecycle(
+        config=_build_config(tmp_path, node_id="node-a"),
+        persistence=_DocumentStatePersistence({"node": {"node_id": "node-a"}}),
+    )
+    state = NodeState(node_id="node-a", seeds=("old:9000",))
+    registry = MemberRegistry(
+        {
+            f"node-{i}": Member(
+                f"node-{i}", f"peer-{i}:7001", 1, MemberPhase.READY, (f"{i:x}",)
+            )
+            for i in range(10)
+        }
+    )
+
+    seeds = lifecycle._drain_seeds(state, registry)
+
+    assert len(seeds) == DRAIN_SEED_LIMIT
+    assert len(set(seeds)) == DRAIN_SEED_LIMIT
+    assert all(seed.startswith("peer-") for seed in seeds)
 
 
 @pytest.mark.tourillon
@@ -517,9 +585,6 @@ async def test_stop_cancels_active_join_and_stops_components(tmp_path: Path) -> 
     async def stop_client() -> None:
         seen.append("client")
 
-    async def stop_hint_replayer() -> None:
-        seen.append("hint")
-
     async def stop_gossiper() -> None:
         seen.append("gossiper")
 
@@ -527,13 +592,12 @@ async def test_stop_cancels_active_join_and_stops_components(tmp_path: Path) -> 
         seen.append("peer")
 
     lifecycle._stop_client = stop_client  # type: ignore[method-assign]  # noqa: SLF001
-    lifecycle._hint_replayer.stop = stop_hint_replayer  # type: ignore[method-assign]  # noqa: SLF001
     lifecycle._gossiper.stop = stop_gossiper  # type: ignore[method-assign]  # noqa: SLF001
     lifecycle._stop_peer = stop_peer  # type: ignore[method-assign]  # noqa: SLF001
 
     await lifecycle.stop()
 
-    assert seen == ["client", "hint", "cancelled", "gossiper", "peer"]
+    assert seen == ["client", "cancelled", "gossiper", "peer"]
 
 
 @pytest.mark.tourillon
@@ -712,15 +776,15 @@ async def test_start_ready_publish_state_and_sync_success_paths(
     async def start_client() -> None:
         calls.append("client")
 
-    async def start_hint_replayer() -> None:
-        calls.append("hint")
+    async def start_ae() -> None:
+        calls.append("ae")
 
     lifecycle._peer_pool.start = peer_pool_start  # type: ignore[method-assign]  # noqa: SLF001
     lifecycle._sync_full = sync_full  # type: ignore[method-assign]  # noqa: SLF001
     lifecycle._gossiper.start = gossiper_start  # type: ignore[method-assign]  # noqa: SLF001
     lifecycle._publish_state = publish_state  # type: ignore[method-assign]  # noqa: SLF001
     lifecycle._start_client = start_client  # type: ignore[method-assign]  # noqa: SLF001
-    lifecycle._hint_replayer.start = start_hint_replayer  # type: ignore[method-assign]  # noqa: SLF001
+    lifecycle._ae_reconciler.start = start_ae  # type: ignore[method-assign]  # noqa: SLF001
 
     await lifecycle._start_ready(ready_state)
     assert calls == [
@@ -729,7 +793,7 @@ async def test_start_ready_publish_state_and_sync_success_paths(
         "gossiper",
         "publish:ready",
         "client",
-        "hint",
+        "ae",
     ]
 
     calls.clear()
@@ -740,7 +804,7 @@ async def test_start_ready_publish_state_and_sync_success_paths(
         tokens=("0x1",),
     )
     await lifecycle._start_ready(ready_no_seeds)
-    assert calls == ["pool", "gossiper", "publish:ready", "client", "hint"]
+    assert calls == ["pool", "gossiper", "publish:ready", "client", "ae"]
 
 
 @pytest.mark.tourillon
@@ -790,61 +854,6 @@ async def test_publish_state_and_sync_full_success_increment_counters(
     assert lifecycle._gossip_stats.bootstrap_ok_total == 2
 
 
-class _TransferRunnerStub:
-    def __init__(self) -> None:
-        loop = asyncio.get_running_loop()
-        self.run_result: asyncio.Future[tuple[list[str], list[str]]] = (
-            loop.create_future()
-        )
-        self.wait_result: asyncio.Future[tuple[list[str], list[str]]] = (
-            loop.create_future()
-        )
-        self.calls: list[tuple[str, ...]] = []
-        self.cancelled = False
-
-    async def run(self, current: Ring, target: Ring) -> tuple[list[str], list[str]]:
-        self.calls.append(("run", current.serial(), target.serial()))
-        return await self.run_result
-
-    async def apply(self, current: Ring, target: Ring) -> None:
-        self.calls.append(("apply", current.serial(), target.serial()))
-
-    async def wait(self) -> tuple[list[str], list[str]]:
-        self.calls.append(("wait",))
-        return await self.wait_result
-
-    async def cancel(self) -> None:
-        self.cancelled = True
-
-
-class _RingTopologyStub:
-    def __init__(self, ring: Ring) -> None:
-        self._ring = ring
-        self.changes: asyncio.Queue[Ring] = asyncio.Queue()
-
-    async def snapshot(self) -> SimpleNamespace:
-        return SimpleNamespace(ring=self._ring)
-
-    async def wait_for_ring_change(self, serial: str) -> Ring:
-        _ = serial
-        return await self.changes.get()
-
-
-def _joining_lifecycle(
-    tmp_path: Path, ring: Ring
-) -> tuple[NodeLifecycle, _TransferRunnerStub, _RingTopologyStub]:
-    lifecycle = _build_lifecycle(
-        config=_build_config(tmp_path, node_id="node-a"),
-        persistence=_DocumentStatePersistence(
-            {"node": {"node_id": "node-a", "phase": "joining", "epoch": 1}}
-        ),
-    )
-    runner, topology = _TransferRunnerStub(), _RingTopologyStub(ring)
-    lifecycle._transfer_runner = runner  # type: ignore[assignment]  # noqa: SLF001
-    lifecycle._topologymgr = topology  # type: ignore[assignment]  # noqa: SLF001
-    return lifecycle, runner, topology
-
-
 _JOINING = Member(
     node_id="node-a",
     peer_address="127.0.0.1:7001",
@@ -854,69 +863,11 @@ _JOINING = Member(
 )
 
 
-@pytest.mark.tourillon
-@pytest.mark.asyncio
-async def test_run_transfers_returns_the_results_once_transfers_settle(
-    tmp_path: Path,
-) -> None:
-    ring = Ring([VNode(token=0, node_id="node-b")])
-    lifecycle, runner, _ = _joining_lifecycle(tmp_path, ring)
-    runner.run_result.set_result((["r1"], []))
-
-    assert await lifecycle._run_transfers(_JOINING) == (["r1"], [])  # noqa: SLF001
-    assert runner.calls == [
-        ("run", ring.serial(), ring.add_vnodes(_JOINING.vnodes).serial())
-    ]
-    assert runner.cancelled is False
-
-
-@pytest.mark.tourillon
-@pytest.mark.asyncio
-async def test_run_transfers_replans_on_ring_change_and_awaits_the_new_plan(
-    tmp_path: Path,
-) -> None:
-    ring = Ring([VNode(token=0, node_id="node-b")])
-    changed = ring.add_vnodes([VNode(token=64, node_id="node-c")])
-    lifecycle, runner, topology = _joining_lifecycle(tmp_path, ring)
-    # The first plan settles while the ring changes: its results are stale.
-    runner.run_result.set_result((["stale"], []))
-    runner.wait_result.set_result((["r1", "r2"], ["r3"]))
-    topology.changes.put_nowait(changed)
-
-    assert await lifecycle._run_transfers(_JOINING) == (
-        ["r1", "r2"],
-        ["r3"],
-    )  # noqa: SLF001
-    assert runner.calls[1:] == [
-        ("apply", changed.serial(), changed.add_vnodes(_JOINING.vnodes).serial()),
-        ("wait",),
-    ]
-
-
-@pytest.mark.tourillon
-@pytest.mark.asyncio
-async def test_run_transfers_cancels_the_transfers_when_the_join_is_cancelled(
-    tmp_path: Path,
-) -> None:
-    lifecycle, runner, _ = _joining_lifecycle(
-        tmp_path, Ring([VNode(token=0, node_id="node-b")])
-    )
-
-    task = asyncio.create_task(lifecycle._run_transfers(_JOINING))  # noqa: SLF001
-    for _ in range(5):
-        await asyncio.sleep(0)
-    task.cancel()
-
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert runner.cancelled is True
-
-
 class _JoinStubs:
     def __init__(
         self,
         events: list[str],
-        outcomes: list[tuple[list[str], list[str]]],
+        outcomes: list[bool],
         synced: list[bool],
     ) -> None:
         self.events = events
@@ -933,17 +884,22 @@ class _JoinStubs:
     async def sync_full(self, _state: NodeState) -> bool:
         return self.synced.pop(0)
 
-    async def run_transfers(self, _member: Member) -> tuple[list[str], list[str]]:
-        return self.outcomes.pop(0)
+    async def start_ae(self) -> None:
+        self.events.append("ae-start")
+
+    async def stop_ae(self) -> None:
+        self.events.append("ae-stop")
+
+    async def sync_in(self) -> None:
+        self.events.append("sync-in")
+        if not self.outcomes.pop(0):
+            raise RuntimeError("sync failed")
 
     async def transition_to(self, _state: NodeState, phase: MemberPhase) -> NodeState:
         return NodeState(node_id="node-a", phase=phase, epoch=2, tokens=("0x80",))
 
     async def start_client(self) -> None:
         self.events.append("client")
-
-    async def start_hint_replayer(self) -> None:
-        self.events.append("hint")
 
     async def stop_gossiper(self) -> None:
         self.events.append("gossiper-stopped")
@@ -954,40 +910,114 @@ class _JoinStubs:
         lifecycle._gossiper.stop = self.stop_gossiper  # type: ignore[method-assign]  # noqa: SLF001
         lifecycle._publish_state = self.publish_state  # type: ignore[method-assign]  # noqa: SLF001
         lifecycle._sync_full = self.sync_full  # type: ignore[method-assign]  # noqa: SLF001
-        lifecycle._run_transfers = self.run_transfers  # type: ignore[method-assign]  # noqa: SLF001
+        lifecycle._ae_reconciler.start = self.start_ae  # type: ignore[method-assign]  # noqa: SLF001
+        lifecycle._ae_reconciler.stop = self.stop_ae  # type: ignore[method-assign]  # noqa: SLF001
+        lifecycle._ae_reconciler.sync_in = self.sync_in  # type: ignore[method-assign]  # noqa: SLF001
         lifecycle._transition_to = self.transition_to  # type: ignore[method-assign]  # noqa: SLF001
         lifecycle._start_client = self.start_client  # type: ignore[method-assign]  # noqa: SLF001
-        lifecycle._hint_replayer.start = self.start_hint_replayer  # type: ignore[method-assign]  # noqa: SLF001
 
 
 @pytest.mark.tourillon
 @pytest.mark.asyncio
-async def test_perform_join_moves_to_ready_or_failed_from_the_transfer_results(
+async def test_perform_join_moves_to_ready_or_failed_from_ae_sync(
     tmp_path: Path,
 ) -> None:
-    lifecycle, _, _ = _joining_lifecycle(
-        tmp_path, Ring([VNode(token=0, node_id="node-b")])
+    lifecycle = _build_lifecycle(
+        config=_build_config(tmp_path, node_id="node-a"),
+        persistence=_DocumentStatePersistence(
+            {"node": {"node_id": "node-a", "phase": "joining", "epoch": 1}}
+        ),
     )
     state = NodeState(
         node_id="node-a", phase=MemberPhase.JOINING, epoch=1, tokens=("0x80",)
     )
     events: list[str] = []
-    outcomes: list[tuple[list[str], list[str]]] = [(["r1"], []), (["r1"], ["r2"])]
+    outcomes = [True, False]
     synced = [True, True, False]
 
     stubs = _JoinStubs(events, outcomes, synced)
     stubs.apply(lifecycle)
 
     await lifecycle._perform_join(state)  # noqa: SLF001
-    assert events == ["publish:joining", "client", "publish:ready", "hint"]
+    assert events == [
+        "publish:joining",
+        "publish:joining",
+        "ae-start",
+        "sync-in",
+        "client",
+        "publish:ready",
+    ]
 
     events.clear()
     await lifecycle._perform_join(state)  # noqa: SLF001
-    assert events == ["publish:joining", "publish:failed", "gossiper-stopped"]
+    assert events == [
+        "publish:joining",
+        "publish:joining",
+        "ae-start",
+        "sync-in",
+        "publish:failed",
+        "ae-stop",
+        "gossiper-stopped",
+    ]
 
     events.clear()
     await lifecycle._perform_join(
         state
-    )  # membership sync failed: no transfer at all  # noqa: SLF001
-    assert events == ["publish:joining", "publish:failed", "gossiper-stopped"]
+    )  # membership sync failed: no AE sync at all  # noqa: SLF001
+    assert events == [
+        "publish:joining",
+        "publish:failed",
+        "ae-stop",
+        "gossiper-stopped",
+    ]
     assert outcomes == []
+
+
+@pytest.mark.tourillon
+@pytest.mark.parametrize("synced", [True, False])
+async def test_resuming_drain_starts_ae_only_after_membership_sync(
+    tmp_path: Path, synced: bool
+) -> None:
+    lifecycle = _build_lifecycle(
+        config=_build_config(tmp_path, node_id="node-a"),
+        persistence=_DocumentStatePersistence(
+            {
+                "node": {
+                    "node_id": "node-a",
+                    "phase": "draining",
+                    "epoch": 1,
+                    "seeds": ["seed:9000"],
+                }
+            }
+        ),
+    )
+    events: list[str] = []
+
+    async def record(name: str) -> None:
+        events.append(name)
+
+    async def sync(_state: NodeState) -> bool:
+        events.append("membership")
+        return synced
+
+    async def publish(_state: NodeState) -> None:
+        events.append("publish")
+
+    async def drain(_state: NodeState) -> None:
+        events.append("drain")
+
+    lifecycle._start_peer = lambda: record("peer")  # type: ignore[method-assign]  # noqa: SLF001
+    lifecycle._peer_pool.start = lambda: record("pool")  # type: ignore[method-assign]  # noqa: SLF001
+    lifecycle._sync_full = sync  # type: ignore[method-assign]  # noqa: SLF001
+    lifecycle._gossiper.start = lambda: record("gossip")  # type: ignore[method-assign]  # noqa: SLF001
+    lifecycle._publish_state = publish  # type: ignore[method-assign]  # noqa: SLF001
+    lifecycle._start_client = lambda: record("client")  # type: ignore[method-assign]  # noqa: SLF001
+    lifecycle._ae_reconciler.start = lambda: record("ae")  # type: ignore[method-assign]  # noqa: SLF001
+    lifecycle._perform_drain = drain  # type: ignore[method-assign]  # noqa: SLF001
+
+    await lifecycle._startup_draining()  # noqa: SLF001
+
+    expected = ["peer", "pool", "membership"]
+    if synced:
+        expected += ["gossip", "publish", "client", "ae", "drain"]
+    assert events == expected

@@ -18,11 +18,30 @@ Feature: Operate a real Tourillon database through its command-line tools
     When I write through B, update through A and delete through B
     Then both nodes return the exact surviving values and no deleted value
 
+  Scenario: Repeated overwrites keep a bounded identical history on every replica
+    Given an authorized single-node database
+    When I configure and start node B and request that it join node A
+    Then both nodes converge to the same stable ready membership
+    When I overwrite the same key five times alternating between A and B
+    Then both nodes return the last overwrite
+    And after stopping both nodes each replica stores the same two newest versions
+
   Scenario: Restart preserves identity, values and deletions
     Given an authorized single-node database
     And a surviving value and a deleted value
     When I stop and restart the node using the same configuration and storage
     Then the node retains its identity, ring tokens, surviving value and deletion
+
+  Scenario: Drain a node after joining a cluster
+    Given two ready nodes configured for immediate handoff
+    And a value written through the node to drain
+    When I request the drain of that node
+    Then the drained node becomes idle and the other node retains the value
+
+  Scenario: Reject draining the only node
+    Given an authorized single-node database
+    When I request the only node to drain
+    Then the drain is rejected and the node stays ready
 
   Scenario: Typed values round trip without data loss
     Given an authorized single-node database
@@ -38,6 +57,8 @@ Feature: Operate a real Tourillon database through its command-line tools
     Given an authorized single-node database
     When I write a value demanding more replicas than the database holds
     Then the write fails but the value is readable and the handle resumes it
+    When I write with a quorum above the configured replication factor
+    Then the write is rejected before the value is created
 
   Scenario: Invalid node configuration fails without leaving a server
     Given a generated node and authorized client configuration

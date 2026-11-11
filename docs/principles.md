@@ -18,7 +18,7 @@ implemented and the [backlog](backlog.md) for known gaps and open questions.
   more.
 - Offer a minimalistic, predictable API that integrates easily with existing
   distributed systems.
-- Allow configurable consistency levels (eventual, strong, tunable).
+- Explore configurable consistency policies; the current implementation exposes numeric read and write quorums per request.
 - Minimize external dependencies to remain lightweight and portable.
 
 ## Architectural principles
@@ -47,6 +47,7 @@ implemented and the [backlog](backlog.md) for known gaps and open questions.
 ### High availability
 
 - **Automatic rebalance** of partitions when topology changes.
+- **Anti-entropy as the convergence point**: read repair and handoff publish obligations, while periodic reconciliation closes divergence that is not triggered by a request.
 - **Label-based anti-affinity** ensuring replicas of the same shard do not land
   on nodes sharing common failure domains (rack, zone, region, provider, etc.).
 - Namespace-level configurable replication.

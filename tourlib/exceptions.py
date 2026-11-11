@@ -38,3 +38,7 @@ class ResponseTimeoutError(EnvelopeError):
 
 class ValidationError(ValueError):
     """Raised when a configuration or document fails structural validation."""
+
+
+class UnknownContextError(KeyError):
+    """Raised when a requested client context does not exist."""

@@ -13,7 +13,7 @@ header   := struct ">B H B 16s I B 7s"
 mode     := 0 RPC | 1 fire-and-forget
 ```
 
-Changing the header struct, the field order, `PROTOCOL_VERSION` or `MSGPACK_SCHEMA_ID` is a **breaking protocol change**. It requires an explicit compatibility story and tests for both the old and new shape. Never do it casually.
+Changing the header struct, the field order, `PROTOCOL_VERSION` or `MSGPACK_SCHEMA_ID` is a **breaking protocol change**. Update implementations and tests together; do not preserve a public wire format without an explicit product decision.
 
 ## Kind naming
 
@@ -84,7 +84,7 @@ class XService:
 
 - Register it in `tourclient/core/services/registry.py` with an accurate `supported_endpoints` frozenset.
 - `client` endpoint = user-facing API; `peer` endpoint = operator/internal access. Current matrix: `probe` client+peer, `kv` client+peer, `node` peer, `inspect` peer.
-- Internal kinds (`gossip.*`, `replication.*`, `transfer.*`) deliberately have **no** client service. Do not add one without a stated reason.
+- Internal kinds (`gossip.*`, `replication.*`, `ae.*`) deliberately have **no** client service. Do not add one without a stated reason.
 - Always check the response kind before decoding. Map `.reject` to `RequestRejectedError` and unexpected kinds to `ResponseError`.
 - Paginated calls (`node.inspect`) must make progress: validate the cursor advances and bound the loop.
 

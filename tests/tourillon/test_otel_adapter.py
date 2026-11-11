@@ -15,9 +15,19 @@
 from typing import cast
 
 import pytest
-from opentelemetry.trace import Status, StatusCode
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.trace import (
+    NonRecordingSpan,
+    SpanContext,
+    Status,
+    StatusCode,
+    TraceFlags,
+    get_current_span,
+    use_span,
+)
 
 from tourillon.core.config import TelemetryConfig
+from tourillon.core.telemetry import build_noop_telemetry
 from tourillon.infra.adapter.telemetry import otel_adapter
 from tourillon.infra.adapter.telemetry.otel_provider import OpenTelemetryProvider
 from tourlib.exceptions import ValidationError
@@ -117,6 +127,151 @@ class _FakeTraceApi:
     def get_tracer(self, name: str) -> _FakeTracer:
         self.tracer_names.append(name)
         return self.tracer
+
+
+@pytest.mark.tourillon
+def test_inject_context_encodes_sampled_current_span() -> None:
+    telemetry = otel_adapter.OpenTelemetryTelemetry(
+        tracer=TracerProvider().get_tracer("test")
+    )
+    span_context = SpanContext(
+        trace_id=0x1234,
+        span_id=0x5678,
+        is_remote=False,
+        trace_flags=TraceFlags(TraceFlags.SAMPLED),
+    )
+
+    with use_span(NonRecordingSpan(span_context)):
+        assert telemetry.inject_context() == (
+            b"\x01"
+            + (0x1234).to_bytes(16, "big")
+            + (0x5678).to_bytes(8, "big")
+            + b"\x01"
+        )
+
+    assert telemetry.inject_context() == b""
+
+
+@pytest.mark.tourillon
+def test_inject_context_ignores_disabled_invalid_and_unsampled_spans() -> None:
+    enabled = otel_adapter.OpenTelemetryTelemetry(
+        tracer=TracerProvider().get_tracer("test")
+    )
+    disabled = otel_adapter.OpenTelemetryTelemetry()
+    noop = build_noop_telemetry()
+    unsampled = SpanContext(
+        trace_id=1,
+        span_id=2,
+        is_remote=False,
+        trace_flags=TraceFlags(0),
+    )
+    sampled = SpanContext(
+        trace_id=1,
+        span_id=2,
+        is_remote=False,
+        trace_flags=TraceFlags(TraceFlags.SAMPLED),
+    )
+
+    with use_span(NonRecordingSpan(unsampled)):
+        assert enabled.inject_context() == b""
+
+    with use_span(NonRecordingSpan(sampled)):
+        assert disabled.inject_context() == b""
+        assert noop.inject_context() == b""
+
+    with use_span(
+        NonRecordingSpan(
+            SpanContext(
+                trace_id=0,
+                span_id=2,
+                is_remote=False,
+                trace_flags=TraceFlags(TraceFlags.SAMPLED),
+            )
+        )
+    ):
+        assert enabled.inject_context() == b""
+
+
+@pytest.mark.tourillon
+def test_extract_context_sets_remote_parent_and_restores_current_span() -> None:
+    tracer = TracerProvider().get_tracer("test")
+    telemetry = otel_adapter.OpenTelemetryTelemetry(tracer=tracer)
+    with tracer.start_as_current_span("sender") as sender:
+        context = telemetry.inject_context()
+        sender_context = sender.get_span_context()
+        with telemetry.extract_context(context):
+            parent = get_current_span().get_span_context()
+            assert parent.is_remote
+            assert parent.trace_id == sender_context.trace_id
+            assert parent.span_id == sender_context.span_id
+            assert parent.trace_flags == sender_context.trace_flags
+            with tracer.start_as_current_span("receiver") as receiver:
+                assert receiver.get_span_context().trace_id == sender_context.trace_id
+                assert receiver.parent is not None
+                assert receiver.parent.span_id == sender_context.span_id
+
+        assert get_current_span() is sender
+
+
+@pytest.mark.tourillon
+@pytest.mark.parametrize(
+    "data",
+    [b"", b"\x01", b"\x02" + b"\x01" * 25, b"\x01" + b"\x00" * 25],
+)
+def test_extract_invalid_context_starts_new_trace(data: bytes) -> None:
+    tracer = TracerProvider().get_tracer("test")
+    telemetry = otel_adapter.OpenTelemetryTelemetry(tracer=tracer)
+    with tracer.start_as_current_span("ambient") as ambient:
+        with telemetry.extract_context(data):
+            assert not get_current_span().get_span_context().is_valid
+            with tracer.start_as_current_span("receiver") as receiver:
+                assert receiver.parent is None
+                assert (
+                    receiver.get_span_context().trace_id
+                    != ambient.get_span_context().trace_id
+                )
+
+        assert get_current_span() is ambient
+
+
+@pytest.mark.tourillon
+def test_extract_context_is_noop_when_tracing_is_disabled() -> None:
+    tracer = TracerProvider().get_tracer("test")
+    with tracer.start_as_current_span("ambient") as ambient:
+        for telemetry in (
+            otel_adapter.OpenTelemetryTelemetry(),
+            build_noop_telemetry(),
+        ):
+            with telemetry.extract_context(b"invalid"):
+                assert get_current_span() is ambient
+
+            assert get_current_span() is ambient
+
+
+@pytest.mark.tourillon
+def test_extract_context_restores_previous_span_after_error() -> None:
+    tracer = TracerProvider().get_tracer("test")
+    telemetry = otel_adapter.OpenTelemetryTelemetry(tracer=tracer)
+    with tracer.start_as_current_span("ambient") as ambient:
+        with (
+            pytest.raises(RuntimeError, match="failure"),
+            telemetry.extract_context(b""),
+        ):
+            raise RuntimeError("failure")
+
+        assert get_current_span() is ambient
+
+
+@pytest.mark.tourillon
+def test_decode_context_preserves_flags_and_rejects_zero_span_id() -> None:
+    encoded = b"\x01" + (1).to_bytes(16, "big") + (2).to_bytes(8, "big") + b"\x00"
+    decoded = otel_adapter.decode_trace_context(encoded)
+    assert decoded is not None
+    assert decoded.is_remote
+    assert decoded.trace_flags == TraceFlags(0)
+    assert (
+        otel_adapter.decode_trace_context(encoded[:17] + b"\x00" * 8 + b"\x01") is None
+    )
 
 
 @pytest.mark.tourillon

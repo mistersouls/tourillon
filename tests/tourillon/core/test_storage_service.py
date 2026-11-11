@@ -14,12 +14,14 @@
 
 import asyncio
 import time
+from collections.abc import Mapping, Sequence
 from contextlib import asynccontextmanager
 from time import perf_counter
 from typing import Any, cast
 
 import pytest
 
+from tourillon.core.ae.obligations import ObligationQueue
 from tourillon.core.exceptions import (
     InvalidQuorumError,
     InvalidRepairTokenError,
@@ -29,15 +31,16 @@ from tourillon.core.exceptions import (
     VersionNotFoundError,
 )
 from tourillon.core.models.clock import HLCClock
-from tourillon.core.models.config import ReadRepairConfig
 from tourillon.core.models.member import Member, MemberPhase
-from tourillon.core.models.repair import RepairIssue, decode_token, encode_token
+from tourillon.core.models.repair import RepairIssue
+from tourillon.core.models.replication import LookupRequest, WriteRequest
 from tourillon.core.models.req import HintRequest
 from tourillon.core.models.storageschema import (
     Key,
     Keyspace,
     KVPair,
     KVRef,
+    Obligation,
     PartitionAddress,
     Pid,
     Record,
@@ -45,29 +48,36 @@ from tourillon.core.models.storageschema import (
     TagKind,
     Value,
 )
-from tourillon.core.partition.partitioner import Partitioner
 from tourillon.core.partition.placement import (
     PlacementStrategy,
     Preference,
     PreferenceList,
 )
 from tourillon.core.partition.types import LogicalPartition, PartitionPlacement
+from tourillon.core.peer.caller import Caller
 from tourillon.core.peer.pool import PeerPool
-from tourillon.core.ports.storage import Storage
-from tourillon.core.services.store import StoreService
+from tourillon.core.services.storage import StorageService
+from tourillon.core.services.storage import StorageService as LegacyStorageService
 from tourillon.core.spaces.vnode import VNode
+from tourillon.core.storage.local import LocalStore
 from tourlib.adapter import MsgPackSerializer
 from tourlib.constant import MAX_CLOCK_SKEW_MS, MAX_QUORUM
 from tourlib.envelope import Envelope, build_envelope
+from tourlib.handle import DictPayload
 from tourlib.models.kv import DeleteRequest, GetRequest, PutRequest, RepairRequest
 from tourlib.models.ts import HLCTimestamp
 from tourlib.models.version import Address, Meta, Version
-from tourlib.port import Serializer
 
 
 class _PlacementStub:
-    def __init__(self, preferences: tuple[Preference, ...], pid: int = 7) -> None:
+    def __init__(
+        self,
+        preferences: tuple[Preference, ...],
+        pid: int = 7,
+        replication_factor: int = MAX_QUORUM,
+    ) -> None:
         self._preferences = preferences
+        self.replication_factor = replication_factor
         self._placement = PartitionPlacement(
             group=0,
             vnode=VNode(
@@ -82,6 +92,9 @@ class _PlacementStub:
     async def placement_for(self, addr: Address) -> PartitionPlacement:
         return self._placement
 
+    def pid_of(self, addr: Address) -> int:
+        return self._placement.partition.pid
+
 
 class _StoreStub:
     def __init__(self, record: Record | None = None) -> None:
@@ -89,6 +102,7 @@ class _StoreStub:
         self.get_calls: list[PartitionAddress] = []
         self.put_calls: list[Record] = []
         self.written: list[KVPair] = []
+        self.obligations: list[Obligation] = []
 
     def on_put(self, kv: KVPair) -> None:
         """Hook for the session stub; subclasses raise here to fail a write."""
@@ -98,9 +112,40 @@ class _StoreStub:
         self.get_calls.append(key)
         return self.record
 
-    async def put(self, record: Record) -> Record:
+    async def read_records(
+        self, keys: list[Key], max_bytes: int
+    ) -> tuple[list[Record], int]:
+        assert max_bytes > 0
+        records = [record for record in [self.record, *self.put_calls] if record]
+        return [
+            record for record in records if record.key in keys and record.tag.owned()
+        ], len(keys)
+
+    async def put(self, record: Record) -> bool:
+        self.on_put(
+            KVPair(
+                record.key.to_bytes(Keyspace.LOGS),
+                record.value.to_bytes(),
+                Keyspace.LOGS,
+            )
+        )
+        self.on_put(
+            KVPair(
+                record.key.to_bytes(Keyspace.TAGS),
+                record.tag.to_bytes(),
+                Keyspace.TAGS,
+            )
+        )
         self.put_calls.append(record)
-        return record
+        self.record = record
+        return True
+
+    async def hint(self, record: Record, targets: list[str]) -> list[Obligation]:
+        if self.record is None or self.record.key.ts < record.key.ts:
+            await self.put(record)
+        obligations = [Obligation(target, record.key) for target in targets]
+        self.obligations.extend(obligations)
+        return obligations
 
 
 class _SessionStub:
@@ -259,8 +304,15 @@ class _PeerClientStub:
         delay = self._next_delay(envelope.kind)
         if delay:
             await asyncio.sleep(delay)
-        response = self._responses[envelope.kind]
+        if envelope.kind == "replication.hint" and envelope.kind not in self._responses:
+            response = {"written": True}
+        else:
+            response = self._responses[envelope.kind]
         payload_doc = response.pop(0) if isinstance(response, list) else response
+        if envelope.kind in {"replication.read", "replication.lookup"}:
+            payload_doc = {"record": payload_doc}
+        elif envelope.kind in {"replication.write", "replication.hint"}:
+            payload_doc = {"written": True}
         payload = self._serializer.encode(payload_doc)
         return build_envelope(
             kind=f"{envelope.kind}.accept",
@@ -293,6 +345,14 @@ class _PeerPoolStub:
 
     async def release(self, peer_id: str) -> None:
         self.release_calls.append(peer_id)
+
+    @asynccontextmanager
+    async def lease(self, peer_id: str):
+        client = await self.acquire(peer_id)
+        try:
+            yield client
+        finally:
+            await self.release(peer_id)
 
 
 def _member(node_id: str, bind: str) -> Member:
@@ -367,26 +427,29 @@ def _build_store(
     remote_delays: dict[str, Any] | None = None,
     response_delay: float = 0.05,
     partitioner_pid: int = 7,
-    read_repair: ReadRepairConfig | None = None,
+    replication_factor: int = MAX_QUORUM,
 ) -> tuple[
-    StoreService, _StorageStub, _PeerPoolStub, MsgPackSerializer, _PeerClientStub
+    LegacyStorageService,
+    _StorageStub,
+    _PeerPoolStub,
+    MsgPackSerializer,
+    _PeerClientStub,
 ]:
     serializer = MsgPackSerializer()
     client = _PeerClientStub(serializer, remote_responses, remote_delays)
     peer_pool = _PeerPoolStub(client, known_peers=set(members))
     storage = _StorageStub(local_store)
-    service = StoreService(
+    service = LegacyStorageService(
         node_id=node_id,
-        storage=cast(Storage, cast(object, storage)),
-        partitioner=cast(Partitioner, cast(object, _PartitionerStub(partitioner_pid))),
-        placement_strategy=cast(
-            PlacementStrategy, cast(object, _PlacementStub(preferences))
+        store=cast(LocalStore, local_store),
+        ae_queue=ObligationQueue(),
+        placement=cast(
+            PlacementStrategy,
+            _PlacementStub(preferences, partitioner_pid, replication_factor),
         ),
         clock=HLCClock(node_id),
-        serializer=cast(Serializer, serializer),
-        peer_pool=cast(PeerPool, cast(object, peer_pool)),
+        caller=Caller(cast(PeerPool, peer_pool), serializer),
         response_delay=response_delay,
-        read_repair=read_repair,
     )
     return service, storage, peer_pool, serializer, client
 
@@ -401,6 +464,22 @@ def test_hint_request_roundtrip() -> None:
     rebuilt = HintRequest.from_dict(req.to_dict())
 
     assert rebuilt == req
+
+
+@pytest.mark.tourillon
+@pytest.mark.asyncio
+async def test_exact_version_lookup_reads_owned_version() -> None:
+    addr = Address(namespace=b"ns", key=b"key")
+    owned = _record(addr, data=b"value")
+    store, _, _, _, _ = _build_store(
+        node_id="node-a",
+        preferences=(Preference(node_id="node-a", readable=True, handoff=None),),
+        members={},
+        local_store=_StoreStub(owned),
+        remote_responses={},
+    )
+
+    assert (await store.lookup(LookupRequest(owned.key))).record == owned
 
 
 @pytest.mark.tourillon
@@ -438,7 +517,7 @@ async def test_omitted_quorums_record_one_and_allow_absent_reads() -> None:
     deleted = await store.delete(DeleteRequest(namespace=b"ns", key=b"key"))
     assert deleted is not None
     assert deleted.meta.quorum_write == 1
-    await store.close()
+    await store.wait_complete()
 
 
 @pytest.mark.tourillon
@@ -471,7 +550,7 @@ async def test_get_elects_freshest_version_even_when_outnumbered() -> None:
     version = await store.get(GetRequest(namespace=b"ns", key=b"key"))
 
     assert version == _version(addr, data=b"fresh", wall_ms=9)
-    assert storage.open_calls == [7]
+    assert storage.store.get_calls == [PartitionAddress(Pid(7), addr)]
     assert peer_pool.acquire_calls == ["node-b", "node-c"]
 
 
@@ -494,7 +573,7 @@ async def test_get_coordinates_locally_when_node_in_preference_list() -> None:
     version = await store.get(GetRequest(namespace=b"ns", key=b"key"))
 
     assert version == _version(addr, data=b"local")
-    assert storage.open_calls == [7]
+    assert storage.store.get_calls == [PartitionAddress(Pid(7), addr)]
     assert peer_pool.acquire_calls == ["node-b"]
 
 
@@ -528,7 +607,7 @@ async def test_get_fans_out_to_all_available_preference_targets() -> None:
         "replication.read",
     ]
     payload = serializer.decode(client.requests[1].payload)
-    assert payload["addr"]["address"] == {"namespace": b"ns", "key": b"key"}
+    assert payload["address"]["address"] == {"namespace": b"ns", "key": b"key"}
 
 
 @pytest.mark.tourillon
@@ -559,16 +638,14 @@ async def test_put_coordinates_and_uses_handoff_target() -> None:
     assert version.address == addr
     assert version.data == b"value"
     assert version.meta.quorum_write == 1
-    assert storage.open_calls == [7]
+    assert len(storage.store.put_calls) == 1
     assert [request.kind for request in client.requests] == [
         "replication.write",
-        "replication.write",
+        "replication.hint",
     ]
     second_payload = serializer.decode(client.requests[1].payload)
-    assert second_payload["record"]["tag"]["kind"] == "HINT"
-    assert second_payload["record"]["tag"]["payload"]["sub"] == "LIVE"
-    hinted_tag = Tag.from_dict(second_payload["record"]["tag"])
-    assert Tag.unhint(hinted_tag, "node-c") == Tag(kind=TagKind.LIVE)
+    assert second_payload["target"] == "node-c"
+    assert second_payload["record"]["tag"]["kind"] == "LIVE"
     assert peer_pool.acquire_calls == ["node-b", "node-d"]
 
 
@@ -593,11 +670,12 @@ async def test_put_replicates_to_handoff_and_readable_targets() -> None:
 
     version = await store.put(PutRequest(namespace=b"ns", key=b"key", value=b"value"))
 
-    assert version == _version(addr, data=b"hinted")
+    assert version.address == addr
+    assert version.data == b"value"
     assert storage.open_calls == []
     assert peer_pool.acquire_calls == ["node-z", "node-c"]
     assert [request.kind for request in client.requests] == [
-        "replication.write",
+        "replication.hint",
         "replication.write",
     ]
 
@@ -630,10 +708,10 @@ async def test_delete_returns_unique_versions() -> None:
     assert version.address == addr
     assert version.data == b""
     assert version.meta.quorum_write == 1
-    assert storage.open_calls == [7]
+    assert len(storage.store.put_calls) == 1
     assert [request.kind for request in client.requests] == [
         "replication.write",
-        "replication.write",
+        "replication.hint",
     ]
     assert peer_pool.acquire_calls == ["node-b", "node-d"]
 
@@ -665,13 +743,15 @@ async def test_put_returns_after_quorum_without_waiting_for_slow_replicas() -> N
     )
     elapsed = perf_counter() - started
 
-    assert version == _version(addr, data=b"quorum")
+    assert version.address == addr
+    assert version.data == b"quorum"
     assert elapsed < 0.1
     assert peer_pool.acquire_calls == ["node-b", "node-c"]
     assert [request.kind for request in client.requests] == [
         "replication.write",
         "replication.write",
     ]
+    await store.wait_complete()
 
 
 @pytest.mark.tourillon
@@ -729,7 +809,8 @@ async def test_put_skips_unreadable_preference_without_handoff() -> None:
 
     version = await store.put(PutRequest(namespace=b"ns", key=b"key", value=b"value"))
 
-    assert version == _version(addr, data=b"remote")
+    assert version.address == addr
+    assert version.data == b"value"
     assert storage.open_calls == []
     assert [request.kind for request in client.requests] == ["replication.write"]
     assert peer_pool.acquire_calls == ["node-c"]
@@ -761,11 +842,11 @@ async def test_put_raises_when_remote_response_kind_is_invalid() -> None:
         cast(_PeerClientStub, cast(object, client)), known_peers={"node-b"}
     )
     storage = _StorageStub(_StoreStub())
-    service = StoreService(
+    service = LegacyStorageService(
         node_id="node-a",
-        storage=cast(Storage, cast(object, storage)),
-        partitioner=cast(Partitioner, cast(object, _PartitionerStub())),
-        placement_strategy=cast(
+        store=cast(LocalStore, storage.store),
+        ae_queue=ObligationQueue(),
+        placement=cast(
             PlacementStrategy,
             cast(
                 object,
@@ -775,17 +856,12 @@ async def test_put_raises_when_remote_response_kind_is_invalid() -> None:
             ),
         ),
         clock=HLCClock("node-a"),
-        serializer=cast(Serializer, serializer),
-        peer_pool=cast(PeerPool, cast(object, peer_pool)),
+        caller=Caller(cast(PeerPool, peer_pool), serializer),
     )
 
-    with pytest.raises(
-        StoreOperationError, match="write replication failed"
-    ) as exc_info:
+    with pytest.raises(QuorumNotMetError, match="write quorum not met") as exc_info:
         await service.put(PutRequest(namespace=b"ns", key=b"key", value=b"value"))
-    assert exc_info.value.to_dict()["errors"][0]["message"] == (
-        "invalid response kind for replication.write: replication.write.reject"
-    )
+    assert exc_info.value.to_dict()["errors"][0]["type"] == "AntiEntropyRejectError"
 
 
 @pytest.mark.tourillon
@@ -807,7 +883,7 @@ async def test_get_hides_tombstone_record() -> None:
 
 @pytest.mark.tourillon
 @pytest.mark.asyncio
-async def test_get_returns_hint_record_as_visible_version() -> None:
+async def test_get_excludes_hint_record_from_visible_versions() -> None:
     addr = Address(namespace=b"ns", key=b"key")
     hinted = _hint_record(addr, "node-b", data=b"hinted")
     store, _, peer_pool, _, _ = _build_store(
@@ -820,7 +896,7 @@ async def test_get_returns_hint_record_as_visible_version() -> None:
 
     version = await store.get(GetRequest(namespace=b"ns", key=b"key"))
 
-    assert version == _version(addr, data=b"hinted")
+    assert version is None
     assert peer_pool.acquire_calls == ["node-b"]
 
 
@@ -920,7 +996,7 @@ async def test_get_majority_tombstone_hides_live_version() -> None:
 
 @pytest.mark.tourillon
 @pytest.mark.asyncio
-async def test_get_newer_hinted_tombstone_hides_older_live_version() -> None:
+async def test_get_ignores_hinted_tombstone_when_selecting_owned_version() -> None:
     addr = Address(namespace=b"ns", key=b"key")
     stale = _record(addr, data=b"stale", wall_ms=10)
     hinted_delete = _hint_record(
@@ -939,7 +1015,7 @@ async def test_get_newer_hinted_tombstone_hides_older_live_version() -> None:
 
     version = await store.get(GetRequest(namespace=b"ns", key=b"key"))
 
-    assert version is None
+    assert version == _version(addr, data=b"stale", wall_ms=10)
 
 
 @pytest.mark.tourillon
@@ -1110,10 +1186,9 @@ async def test_failed_replica_write_records_local_hint() -> None:
 
     await store.put(PutRequest(namespace=b"ns", key=b"key", value=b"value"))
 
-    hints = _hints(storage)
-    assert len(hints) == 1
-    assert hints[0].payload.extract_source_prefix()[0] == "node-b"
-    assert hints[0].payload.sub == TagKind.LIVE
+    await store.wait_complete()
+    assert storage.store.obligations == [Obligation("node-b", storage.store.record.key)]
+    assert store._ae_queue.take(1) == storage.store.obligations
 
 
 @pytest.mark.tourillon
@@ -1186,14 +1261,14 @@ async def test_slow_replica_write_is_detached_rather_than_cancelled() -> None:
 
     await store.put(PutRequest(namespace=b"ns", key=b"key", value=b"value"))
 
-    assert len(store._pending_writes) == 1  # noqa: SLF001
-    detached = next(iter(store._pending_writes))  # noqa: SLF001
+    assert len(store._pending) == 1  # noqa: SLF001
+    detached = next(iter(store._pending))  # noqa: SLF001
 
-    await store.close()
+    await store.wait_complete()
 
     assert detached.cancelled() is False
     assert detached.exception() is None
-    assert store._pending_writes == set()  # noqa: SLF001
+    assert store._pending == set()  # noqa: SLF001
     assert _hints(storage) == []
 
 
@@ -1208,9 +1283,9 @@ async def test_close_is_a_no_op_without_detached_writes() -> None:
         remote_responses={},
     )
 
-    await store.close()
+    await store.wait_complete()
 
-    assert store._pending_writes == set()  # noqa: SLF001
+    assert store._pending == set()  # noqa: SLF001
 
 
 @pytest.mark.tourillon
@@ -1260,6 +1335,39 @@ async def test_delete_persists_the_requested_write_quorum() -> None:
 
     assert version is not None
     assert version.meta.quorum_write == 1
+
+
+@pytest.mark.tourillon
+@pytest.mark.parametrize("operation", ["put", "delete", "get", "repair"])
+async def test_quorum_above_replication_factor_is_rejected_before_io(
+    operation: str,
+) -> None:
+    local_store = _StoreStub()
+    store, _, peer_pool, _, _ = _build_store(
+        node_id="node-a",
+        preferences=(Preference(node_id="node-a", readable=True, handoff=None),),
+        members={},
+        local_store=local_store,
+        remote_responses={},
+        replication_factor=1,
+    )
+    with pytest.raises(InvalidQuorumError, match=r"out of range \[1, 1\]"):
+        if operation == "put":
+            await store.put(
+                PutRequest(namespace=b"ns", key=b"key", value=b"v", quorum_write=2)
+            )
+        elif operation == "delete":
+            await store.delete(
+                DeleteRequest(namespace=b"ns", key=b"key", quorum_write=2)
+            )
+        elif operation == "get":
+            await store.get(GetRequest(namespace=b"ns", key=b"key", quorum_read=2))
+        else:
+            await store.repair(RepairRequest(token="invalid", quorum_write=2))
+
+    assert local_store.written == []
+    assert local_store.get_calls == []
+    assert peer_pool.acquire_calls == []
 
 
 @pytest.mark.tourillon
@@ -1333,19 +1441,15 @@ async def test_replicated_write_with_a_consistent_pid_is_not_flagged() -> None:
         partitioner_pid=7,
     )
 
-    applied = await store.write(_record(addr, pid=7))
+    applied = await store.write(WriteRequest(_record(addr, pid=7)))
 
-    assert applied.key.pid.value == 7
-    assert store.stats.foreign_writes == 0
+    assert applied.written
+    assert local_store.record.key.pid.value == 7
 
 
 @pytest.mark.tourillon
 @pytest.mark.asyncio
-async def test_replicated_write_with_a_foreign_pid_is_traced_but_applied() -> None:
-    """A record whose pid disagrees with the local ring lands in a group that
-    reads for this address never consult. Refusing it would lose a write the
-    sender believes is durable, so it is applied and counted instead.
-    """
+async def test_replicated_write_with_a_foreign_pid_is_applied() -> None:
     addr = Address(namespace=b"ns", key=b"key")
     local_store = _StoreStub()
     store, _, _, _, _ = _build_store(
@@ -1357,10 +1461,10 @@ async def test_replicated_write_with_a_foreign_pid_is_traced_but_applied() -> No
         partitioner_pid=9,
     )
 
-    applied = await store.write(_record(addr, pid=7))
+    applied = await store.write(WriteRequest(_record(addr, pid=7)))
 
-    assert applied.key.pid.value == 7
-    assert store.stats.foreign_writes == 1
+    assert applied.written
+    assert local_store.record.key.pid.value == 7
     assert local_store.written != []
 
 
@@ -1381,7 +1485,7 @@ async def test_read_repair_catches_up_a_stale_replica() -> None:
     addr = Address(namespace=b"ns", key=b"key")
     fresh = _record(addr, data=b"v2", wall_ms=9)
     stale = _record(addr, data=b"v1", wall_ms=3)
-    store, _, _, _, client = _build_store(
+    store, storage, _, _, client = _build_store(
         node_id="node-a",
         preferences=_two_owners(),
         members={"node-b": _member("node-b", "127.0.0.1:9001")},
@@ -1393,16 +1497,12 @@ async def test_read_repair_catches_up_a_stale_replica() -> None:
     )
 
     version = await store.get(GetRequest(namespace=b"ns", key=b"key"))
-    await store.close()
+    await store.wait_complete()
 
     assert version == _version(addr, data=b"v2", wall_ms=9)
-    assert [request.kind for request in client.requests] == [
-        "replication.read",
-        "replication.write",
-    ]
-    repaired = _sent_record(client.requests[1])
-    assert repaired["key"]["ts"]["wall_ms"] == 9
-    assert store.stats.read_repairs_repaired == 1
+    assert [request.kind for request in client.requests] == ["replication.read"]
+    assert storage.store.obligations == [Obligation("node-b", fresh.key)]
+    assert store._ae_queue.take(1) == storage.store.obligations
 
 
 @pytest.mark.tourillon
@@ -1410,7 +1510,7 @@ async def test_read_repair_catches_up_a_stale_replica() -> None:
 async def test_read_repair_catches_up_a_replica_holding_nothing() -> None:
     addr = Address(namespace=b"ns", key=b"key")
     fresh = _record(addr, data=b"v2", wall_ms=9)
-    store, _, _, _, client = _build_store(
+    store, storage, _, _, client = _build_store(
         node_id="node-a",
         preferences=_two_owners(),
         members={"node-b": _member("node-b", "127.0.0.1:9001")},
@@ -1422,13 +1522,10 @@ async def test_read_repair_catches_up_a_replica_holding_nothing() -> None:
     )
 
     await store.get(GetRequest(namespace=b"ns", key=b"key"))
-    await store.close()
+    await store.wait_complete()
 
-    assert [request.kind for request in client.requests] == [
-        "replication.read",
-        "replication.write",
-    ]
-    assert store.stats.read_repairs_repaired == 1
+    assert [request.kind for request in client.requests] == ["replication.read"]
+    assert storage.store.obligations == [Obligation("node-b", fresh.key)]
 
 
 @pytest.mark.tourillon
@@ -1436,7 +1533,7 @@ async def test_read_repair_catches_up_a_replica_holding_nothing() -> None:
 async def test_read_repair_leaves_an_up_to_date_replica_alone() -> None:
     addr = Address(namespace=b"ns", key=b"key")
     fresh = _record(addr, data=b"v2", wall_ms=9)
-    store, _, _, _, client = _build_store(
+    store, storage, _, _, client = _build_store(
         node_id="node-a",
         preferences=_two_owners(),
         members={"node-b": _member("node-b", "127.0.0.1:9001")},
@@ -1445,10 +1542,10 @@ async def test_read_repair_leaves_an_up_to_date_replica_alone() -> None:
     )
 
     await store.get(GetRequest(namespace=b"ns", key=b"key"))
-    await store.close()
+    await store.wait_complete()
 
     assert [request.kind for request in client.requests] == ["replication.read"]
-    assert store.stats.read_repairs_repaired == 0
+    assert storage.store.obligations == []
 
 
 @pytest.mark.tourillon
@@ -1462,7 +1559,7 @@ async def test_read_repair_repairs_a_missed_delete() -> None:
     addr = Address(namespace=b"ns", key=b"key")
     tombstone = _record(addr, data=b"", tombstone=True, wall_ms=9)
     stale = _record(addr, data=b"v1", wall_ms=3)
-    store, _, _, _, client = _build_store(
+    store, storage, _, _, client = _build_store(
         node_id="node-a",
         preferences=_two_owners(),
         members={"node-b": _member("node-b", "127.0.0.1:9001")},
@@ -1474,20 +1571,41 @@ async def test_read_repair_repairs_a_missed_delete() -> None:
     )
 
     version = await store.get(GetRequest(namespace=b"ns", key=b"key"))
-    await store.close()
+    await store.wait_complete()
 
     assert version is None
-    assert _sent_record(client.requests[1])["tag"]["kind"] == "TOMBSTONE"
-    assert store.stats.read_repairs_repaired == 1
+    assert [request.kind for request in client.requests] == ["replication.read"]
+    assert storage.store.obligations == [Obligation("node-b", tombstone.key)]
+
+
+@pytest.mark.tourillon
+def test_read_repair_selects_the_elected_owned_record() -> None:
+    addr = Address(namespace=b"ns", key=b"key")
+    losing = _record(addr, data=b"a", wall_ms=9)
+    winning = _record(addr, data=b"z", wall_ms=9)
+    tombstone = _record(addr, data=b"z", wall_ms=9, tombstone=True)
+    assert LegacyStorageService._select_record([losing, winning]) == (
+        LegacyStorageService._select_record([winning, losing])
+    )
+    hinted = Record(
+        key=winning.key,
+        value=winning.value,
+        tag=Tag.hint(winning.tag, "node-b"),
+    )
+    assert LegacyStorageService._select_record([hinted, winning]) == winning
+    assert LegacyStorageService._select_record([hinted]) is None
+    assert LegacyStorageService._select_record([winning, tombstone]) == (
+        LegacyStorageService._select_record([tombstone, winning])
+    )
 
 
 @pytest.mark.tourillon
 @pytest.mark.asyncio
 async def test_read_repair_skips_a_handoff_stand_in() -> None:
-    """A stand-in does not own the address; the hint replayer settles that debt."""
+    """A stand-in does not own the address; AE settles that debt."""
     addr = Address(namespace=b"ns", key=b"key")
     fresh = _record(addr, data=b"v2", wall_ms=9)
-    store, _, _, _, client = _build_store(
+    store, storage, _, _, client = _build_store(
         node_id="node-a",
         preferences=(
             Preference(node_id="node-a", readable=True, handoff=None),
@@ -1499,104 +1617,164 @@ async def test_read_repair_skips_a_handoff_stand_in() -> None:
     )
 
     await store.get(GetRequest(namespace=b"ns", key=b"key"))
-    await store.close()
+    await store.wait_complete()
 
     assert [request.kind for request in client.requests] == ["replication.read"]
-    assert store.stats.read_repairs_repaired == 0
+    assert storage.store.obligations == []
 
 
 @pytest.mark.tourillon
 @pytest.mark.asyncio
-async def test_read_repair_is_not_scheduled_when_disabled() -> None:
-    addr = Address(namespace=b"ns", key=b"key")
-    fresh = _record(addr, data=b"v2", wall_ms=9)
-    store, _, _, _, client = _build_store(
-        node_id="node-a",
-        preferences=_two_owners(),
-        members={"node-b": _member("node-b", "127.0.0.1:9001")},
-        local_store=_StoreStub(fresh),
-        remote_responses={"replication.read": None},
-        read_repair=ReadRepairConfig(enabled=False),
-    )
-
-    await store.get(GetRequest(namespace=b"ns", key=b"key"))
-    await store.close()
-
-    assert [request.kind for request in client.requests] == ["replication.read"]
-    assert store.stats.read_repairs_repaired == 0
-
-
-@pytest.mark.tourillon
-@pytest.mark.asyncio
-async def test_read_repair_sampling_counts_what_it_declines_to_repair() -> None:
-    addr = Address(namespace=b"ns", key=b"key")
-    fresh = _record(addr, data=b"v2", wall_ms=9)
-    store, _, _, _, client = _build_store(
-        node_id="node-a",
-        preferences=_two_owners(),
-        members={"node-b": _member("node-b", "127.0.0.1:9001")},
-        local_store=_StoreStub(fresh),
-        remote_responses={"replication.read": None},
-        read_repair=ReadRepairConfig(sample_rate=0.0),
-    )
-
-    await store.get(GetRequest(namespace=b"ns", key=b"key"))
-    await store.close()
-
-    assert [request.kind for request in client.requests] == ["replication.read"]
-    assert store.stats.read_repairs_skipped == 1
-    assert store.stats.read_repairs_repaired == 0
-
-
-@pytest.mark.tourillon
-@pytest.mark.asyncio
-async def test_read_repair_failure_is_counted_not_raised() -> None:
+async def test_read_repair_failure_is_logged_not_raised(caplog) -> None:
     """The read already succeeded; a failed repair must not reach the client."""
     addr = Address(namespace=b"ns", key=b"key")
     fresh = _record(addr, data=b"v2", wall_ms=9)
+
+    class FailingStore(_StoreStub):
+        async def hint(self, record: Record, targets: list[str]) -> list[Obligation]:
+            raise RuntimeError("storage unavailable")
+
     store, _, _, _, _ = _build_store(
         node_id="node-a",
         preferences=_two_owners(),
         members={"node-b": _member("node-b", "127.0.0.1:9001")},
-        local_store=_StoreStub(fresh),
+        local_store=FailingStore(fresh),
         remote_responses={"replication.read": None},
     )
 
     version = await store.get(GetRequest(namespace=b"ns", key=b"key"))
-    await store.close()
+    await store.wait_complete()
 
     assert version == _version(addr, data=b"v2", wall_ms=9)
-    assert store.stats.read_repairs_failed == 1
-    assert store.stats.read_repairs_repaired == 0
+    assert "read-repair" in caplog.text
+    assert "storage unavailable" in caplog.text
+    assert len(store._ae_queue) == 0
 
 
 @pytest.mark.tourillon
-@pytest.mark.asyncio
-async def test_concurrent_reads_do_not_stack_repairs_for_the_same_key() -> None:
+async def test_read_returns_before_local_repair_is_persisted() -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    class SlowStore(_StoreStub):
+        async def put(self, record: Record) -> bool:
+            entered.set()
+            await release.wait()
+            return await super().put(record)
+
     addr = Address(namespace=b"ns", key=b"key")
     fresh = _record(addr, data=b"v2", wall_ms=9)
-    store, _, _, _, client = _build_store(
+    local = SlowStore(_record(addr, data=b"v1", wall_ms=3))
+    store, _, _, _, _ = _build_store(
         node_id="node-a",
         preferences=_two_owners(),
         members={"node-b": _member("node-b", "127.0.0.1:9001")},
-        local_store=_StoreStub(fresh),
-        remote_responses={
-            "replication.read": None,
-            "replication.write": fresh.to_dict(),
-        },
-        remote_delays={"replication.write": 0.05},
+        local_store=local,
+        remote_responses={"replication.read": fresh.to_dict()},
+    )
+    try:
+        version = await asyncio.wait_for(
+            store.get(GetRequest(namespace=b"ns", key=b"key", quorum_read=2)), 1
+        )
+        await asyncio.wait_for(entered.wait(), 1)
+        assert version == _version(addr, data=b"v2", wall_ms=9)
+        assert local.record != fresh
+        assert len(store._ae_queue) == 0
+    finally:
+        release.set()
+        await store.wait_complete()
+    assert local.record == fresh
+    assert local.obligations == []
+
+
+@pytest.mark.tourillon
+async def test_read_repairs_local_without_local_obligation_and_queues_remote(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    addr = Address(namespace=b"ns", key=b"key")
+    fresh = _record(addr, data=b"new", wall_ms=9)
+    stale = _record(addr, data=b"old", wall_ms=3)
+    local = _StoreStub(stale)
+    preferences = (
+        Preference(node_id="node-a", readable=True, handoff=None),
+        Preference(node_id="node-b", readable=True, handoff=None),
+        Preference(node_id="node-c", readable=True, handoff=None),
+    )
+    store, _, _, _, _ = _build_store(
+        node_id="node-a",
+        preferences=preferences,
+        members={},
+        local_store=local,
+        remote_responses={},
     )
 
-    store._start_repair("node-b", fresh)
-    store._start_repair("node-b", fresh)
-    await store.close()
+    async def read_from_target(target: str, address: PartitionAddress) -> Record:
+        return fresh if target == "node-b" else stale
 
-    assert [request.kind for request in client.requests] == ["replication.write"]
-    assert store.stats.read_repairs_repaired == 1
+    monkeypatch.setattr(store, "_read_from_target", read_from_target)
+
+    result = await store.get(GetRequest(namespace=b"ns", key=b"key", quorum_read=3))
+    await store.wait_complete()
+
+    assert result == _version(addr, data=b"new", wall_ms=9)
+    assert local.record == fresh
+    assert local.obligations == [Obligation("node-c", fresh.key)]
+    assert store._ae_queue.take(10) == local.obligations
+
+
+@pytest.mark.tourillon
+async def test_non_owner_coordinator_retains_winner_and_enqueues_repair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    addr = Address(namespace=b"ns", key=b"key")
+    fresh = _record(addr, data=b"v2", wall_ms=9)
+    local = _StoreStub()
+    store, _, _, _, _ = _build_store(
+        node_id="node-c",
+        preferences=_two_owners(),
+        members={
+            "node-a": _member("node-a", "127.0.0.1:9001"),
+            "node-b": _member("node-b", "127.0.0.1:9002"),
+        },
+        local_store=local,
+        remote_responses={"replication.read": fresh.to_dict()},
+    )
+
+    async def read_from_target(target: str, address: PartitionAddress) -> Record | None:
+        return fresh if target == "node-a" else None
+
+    monkeypatch.setattr(store, "_read_from_target", read_from_target)
+    version = await store.get(GetRequest(namespace=b"ns", key=b"key", quorum_read=2))
+    await store.wait_complete()
+    assert version == _version(addr, b"v2", 9)
+    assert local.record == fresh
+    assert local.obligations == [Obligation("node-b", fresh.key)]
+    assert store._ae_queue.take(1) == local.obligations
+
+
+@pytest.mark.tourillon
+async def test_full_ae_queue_keeps_persisted_read_repair() -> None:
+    addr = Address(namespace=b"ns", key=b"key")
+    record = _record(addr, wall_ms=9)
+    store, storage, _, _, _ = _build_store(
+        node_id="node-a",
+        preferences=_two_owners(),
+        members={"node-b": _member("node-b", "127.0.0.1:9001")},
+        local_store=_StoreStub(record),
+        remote_responses={"replication.read": None},
+    )
+    store._ae_queue = ObligationQueue(capacity=1)
+    other = Obligation("node-c", _record(addr, wall_ms=3).key)
+    store._ae_queue.submit([other])
+    store._ae_queue.backlog = False
+    await store.get(GetRequest(namespace=b"ns", key=b"key", quorum_read=2))
+    await store.wait_complete()
+    assert storage.store.obligations == [Obligation("node-b", record.key)]
+    assert store._ae_queue.backlog
+    assert store._ae_queue.overflowed == 1
 
 
 def _repair_token(record: Record) -> str:
-    return encode_token(record.key)
+    return StorageService._encode_token(record.key)
 
 
 @pytest.mark.tourillon
@@ -1610,7 +1788,7 @@ async def test_repair_copies_the_version_to_a_replica_that_lacks_it() -> None:
         members={"node-b": _member("node-b", "127.0.0.1:9001")},
         local_store=_StoreStub(record),
         remote_responses={
-            "replication.lookup": None,
+            "replication.lookup": [None, record.to_dict()],
             "replication.write": record.to_dict(),
         },
     )
@@ -1622,10 +1800,55 @@ async def test_repair_copies_the_version_to_a_replica_that_lacks_it() -> None:
     assert [request.kind for request in client.requests] == [
         "replication.lookup",
         "replication.write",
+        "replication.lookup",
     ]
     copied = _sent_record(client.requests[1])
     assert copied["key"]["ts"]["wall_ms"] == 9
-    assert store.stats.repairs_requested == 1
+
+
+@pytest.mark.tourillon
+async def test_repair_uses_handoff_as_source_but_does_not_count_it() -> None:
+    addr = Address(namespace=b"ns", key=b"key")
+    record = _record(addr, data=b"v1", wall_ms=9)
+    store, _, pool, _, client = _build_store(
+        node_id="node-a",
+        preferences=(Preference(node_id="node-b", readable=False, handoff="node-c"),),
+        members={"node-c": _member("node-c", "127.0.0.1:9001")},
+        local_store=_StoreStub(None),
+        remote_responses={"replication.lookup": record.to_dict()},
+    )
+
+    with pytest.raises(QuorumNotMetError) as caught:
+        await store.repair(RepairRequest(token=_repair_token(record)))
+
+    assert caught.value.received == 0
+    assert pool.acquire_calls == ["node-c", "node-c", "node-c"]
+    assert [request.kind for request in client.requests] == [
+        "replication.lookup",
+        "replication.hint",
+        "replication.lookup",
+    ]
+
+
+@pytest.mark.tourillon
+async def test_repair_does_not_count_a_write_discarded_by_retention() -> None:
+    addr = Address(namespace=b"ns", key=b"key")
+    record = _record(addr, data=b"v1", wall_ms=9)
+    store, _, _, _, _ = _build_store(
+        node_id="node-a",
+        preferences=_two_owners(),
+        members={"node-b": _member("node-b", "127.0.0.1:9001")},
+        local_store=_StoreStub(record),
+        remote_responses={
+            "replication.lookup": None,
+            "replication.write": record.to_dict(),
+        },
+    )
+
+    with pytest.raises(QuorumNotMetError) as caught:
+        await store.repair(RepairRequest(token=_repair_token(record), quorum_write=2))
+
+    assert caught.value.received == 1
 
 
 @pytest.mark.tourillon
@@ -1669,12 +1892,11 @@ async def test_repair_raises_when_no_replica_holds_the_version() -> None:
     # Repair copies, it never creates: nothing found means nothing written.
     assert [request.kind for request in client.requests] == ["replication.lookup"]
     assert excinfo.value.to_dict()["code"] == "version_not_found"
-    assert store.stats.repairs_rejected == 1
 
 
 @pytest.mark.tourillon
 @pytest.mark.asyncio
-async def test_repair_promotes_a_version_that_only_survives_as_a_hint() -> None:
+async def test_repair_does_not_promote_a_version_only_present_as_a_hint() -> None:
     addr = Address(namespace=b"ns", key=b"key")
     hinted = _hint_record(addr, "node-b", data=b"v1", wall_ms=9)
     store, _, _, _, client = _build_store(
@@ -1688,11 +1910,10 @@ async def test_repair_promotes_a_version_that_only_survives_as_a_hint() -> None:
         },
     )
 
-    result = await store.repair(RepairRequest(token=_repair_token(hinted)))
+    with pytest.raises(VersionNotFoundError):
+        await store.repair(RepairRequest(token=_repair_token(hinted)))
 
-    assert result.issue is RepairIssue.REPAIRED
-    copied = _sent_record(client.requests[1])
-    assert copied["tag"]["kind"] == TagKind.LIVE.name
+    assert [request.kind for request in client.requests] == ["replication.lookup"]
 
 
 @pytest.mark.tourillon
@@ -1710,7 +1931,6 @@ async def test_repair_rejects_a_token_that_is_not_a_version_key() -> None:
         await store.repair(RepairRequest(token="not-a-token"))
 
     assert client.requests == []
-    assert store.stats.repairs_requested == 0
 
 
 @pytest.mark.tourillon
@@ -1835,6 +2055,295 @@ async def test_put_quorum_failure_hands_back_a_resumable_token() -> None:
 
     token = excinfo.value.token
     assert token is not None
-    key = decode_token(token)
+    key = StorageService._decode_token(token)
     assert key.address == addr
     assert key.pid.value == 7
+
+
+ADDR = Address(namespace=b"ns", key=b"key")
+
+
+def _storage_record(data: bytes, wall_ms: int, kind: TagKind = TagKind.LIVE) -> Record:
+    return Record(
+        key=Key(
+            pid=Pid(7),
+            address=ADDR,
+            ts=HLCTimestamp(wall_ms=wall_ms, counter=0, node_id="node-a"),
+        ),
+        value=Value(data=data, quorum_write=1),
+        tag=Tag(kind=kind),
+    )
+
+
+def _owner(node_id: str) -> Preference:
+    return Preference(node_id=node_id, readable=True, handoff=None)
+
+
+class _Placement:
+    def __init__(self, preferences: Sequence[Preference]) -> None:
+        self._preferences = tuple(preferences)
+        self.replication_factor = MAX_QUORUM
+
+    async def preference_list(self, addr: Address) -> PreferenceList:
+        placement = PartitionPlacement(
+            group=0,
+            vnode=VNode(token=0, node_id="node-a"),
+            partition=LogicalPartition(pid=7, start=0, end=1),
+        )
+        return PreferenceList(placement=placement, preferences=self._preferences)
+
+    def pid_of(self, addr: Address) -> int:
+        return 7
+
+
+class _Store:
+    def __init__(self, record: Record | None = None, fail: bool = False) -> None:
+        self.record = record
+        self.fail = fail
+        self.puts: list[Record] = []
+        self.obligations: list[Obligation] = []
+
+    async def get(self, address: PartitionAddress) -> Record | None:
+        return self.record
+
+    async def put(self, record: Record) -> bool:
+        if self.fail:
+            raise RuntimeError("storage unavailable")
+
+        self.puts.append(record)
+        self.record = record
+        return True
+
+    async def hint(self, record: Record, targets: list[str]) -> list[Obligation]:
+        if self.record is None or self.record.key.ts < record.key.ts:
+            await self.put(record)
+        obligations = [Obligation(target, record.key) for target in targets]
+        self.obligations.extend(obligations)
+        return obligations
+
+
+class _UnusedCaller:
+    async def rpc(self, peer: str, kind: str, payload: DictPayload) -> dict[str, Any]:
+        raise AssertionError(f"Unexpected remote call: {kind} to {peer}")
+
+
+class _Service(StorageService):
+    """Answer remote reads from a table; the remote transport is not built yet."""
+
+    def __init__(
+        self, remote: Mapping[str, Record | None | Exception], **kwargs: Any
+    ) -> None:
+        super().__init__(**kwargs)
+        self._remote = remote
+
+    async def _remote_read(self, node_id: str, addr: PartitionAddress) -> Record | None:
+        answer = self._remote[node_id]
+        if isinstance(answer, Exception):
+            raise answer
+
+        if answer == "hang":
+            await asyncio.Event().wait()
+
+        return cast(Record | None, answer)
+
+
+def _service(
+    preferences: Sequence[Preference],
+    store: _Store,
+    remote: Mapping[str, Any],
+    node_id: str = "node-a",
+    queue: ObligationQueue | None = None,
+) -> _Service:
+    return _Service(
+        remote,
+        node_id=node_id,
+        store=cast(LocalStore, store),
+        ae_queue=ObligationQueue() if queue is None else queue,
+        placement=_Placement(preferences),
+        caller=cast(Caller, _UnusedCaller()),
+        clock=HLCClock(node_id),
+        response_delay=0.0,
+        response_timeout=0.2,
+    )
+
+
+def _storage_version(data: bytes, wall_ms: int) -> Version:
+    return Version(
+        address=ADDR,
+        data=data,
+        meta=Meta(
+            ts=HLCTimestamp(wall_ms=wall_ms, counter=0, node_id="node-a"),
+            quorum_write=1,
+        ),
+    )
+
+
+@pytest.mark.tourillon
+async def test_get_returns_highest_timestamp_and_repairs_local_and_remote() -> None:
+    fresh, stale = _storage_record(b"new", 9), _storage_record(b"old", 3)
+    store = _Store(stale)
+    queue = ObligationQueue()
+    service = _service(
+        [_owner("node-a"), _owner("node-b"), _owner("node-c")],
+        store,
+        {"node-b": fresh, "node-c": None},
+        queue=queue,
+    )
+
+    version = await service.get(GetRequest(namespace=b"ns", key=b"key", quorum_read=3))
+    await service.wait_complete()
+
+    assert version == _storage_version(b"new", 9)
+    assert store.puts == [fresh]
+    assert store.obligations == [Obligation("node-c", fresh.key)]
+    assert queue.take(10) == store.obligations
+
+
+@pytest.mark.tourillon
+async def test_get_starts_no_repair_when_every_replica_is_current() -> None:
+    fresh = _storage_record(b"new", 9)
+    store = _Store(fresh)
+    service = _service([_owner("node-a"), _owner("node-b")], store, {"node-b": fresh})
+
+    await service.get(GetRequest(namespace=b"ns", key=b"key", quorum_read=2))
+
+    assert service._pending == set()
+    assert store.puts == []
+    assert store.obligations == []
+
+
+@pytest.mark.tourillon
+async def test_non_owner_coordinator_keeps_winner_for_remote_obligations() -> None:
+    fresh = _storage_record(b"new", 9)
+    store = _Store()
+    service = _service(
+        [_owner("node-a"), _owner("node-b")],
+        store,
+        {"node-a": fresh, "node-b": None},
+        node_id="node-c",
+    )
+
+    await service.get(GetRequest(namespace=b"ns", key=b"key", quorum_read=2))
+    await service.wait_complete()
+
+    assert store.puts == [fresh]
+    assert store.obligations == [Obligation("node-b", fresh.key)]
+
+
+@pytest.mark.tourillon
+async def test_unanswered_local_read_is_not_repaired_without_remote_debt() -> None:
+    fresh = _storage_record(b"new", 9)
+
+    class SlowStore(_Store):
+        async def get(self, address: PartitionAddress) -> Record | None:
+            await asyncio.Event().wait()
+            return None
+
+    store = SlowStore()
+    service = _service([_owner("node-a"), _owner("node-b")], store, {"node-b": fresh})
+
+    version = await service.get(GetRequest(namespace=b"ns", key=b"key", quorum_read=1))
+    await service.wait_complete()
+
+    assert version == _storage_version(b"new", 9)
+    assert store.puts == []
+    assert store.obligations == []
+
+
+@pytest.mark.tourillon
+async def test_tombstone_wins_and_is_hidden_from_the_client() -> None:
+    tombstone = _storage_record(b"", 9, TagKind.TOMBSTONE)
+    store = _Store(_storage_record(b"old", 3))
+    service = _service(
+        [_owner("node-a"), _owner("node-b")], store, {"node-b": tombstone}
+    )
+
+    version = await service.get(GetRequest(namespace=b"ns", key=b"key", quorum_read=2))
+    await service.wait_complete()
+
+    assert version is None
+    assert store.puts == [tombstone]
+
+
+@pytest.mark.tourillon
+async def test_handoff_stand_in_is_read_but_never_repaired() -> None:
+    fresh = _storage_record(b"new", 9)
+    store = _Store(fresh)
+    service = _service(
+        [
+            _owner("node-a"),
+            Preference(node_id="node-c", readable=False, handoff="node-b"),
+        ],
+        store,
+        {"node-b": None},
+    )
+
+    await service.get(GetRequest(namespace=b"ns", key=b"key", quorum_read=2))
+
+    assert service._pending == set()
+    assert store.obligations == []
+
+
+@pytest.mark.tourillon
+async def test_repair_failure_is_logged_not_raised(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = _Store(fail=True)
+    service = _service(
+        [_owner("node-a"), _owner("node-b")],
+        store,
+        {"node-b": _storage_record(b"new", 9)},
+    )
+
+    version = await service.get(GetRequest(namespace=b"ns", key=b"key", quorum_read=2))
+    await service.wait_complete()
+
+    assert version == _storage_version(b"new", 9)
+    assert "read-repair" in caplog.text
+    assert "storage unavailable" in caplog.text
+
+
+@pytest.mark.tourillon
+async def test_quorum_not_met_reports_failures_and_timeouts() -> None:
+    service = _service(
+        [_owner("node-a"), _owner("node-b"), _owner("node-c")],
+        _Store(),
+        {"node-b": RuntimeError("down"), "node-c": "hang"},
+    )
+
+    with pytest.raises(QuorumNotMetError) as error:
+        await service.get(GetRequest(namespace=b"ns", key=b"key", quorum_read=2))
+
+    assert "no response from node-c within 0.2s" in str(error.value.errors)
+
+
+@pytest.mark.tourillon
+async def test_read_fails_when_no_replica_answers() -> None:
+    service = _service([_owner("node-b")], _Store(), {"node-b": RuntimeError("down")})
+
+    with pytest.raises(StoreOperationError):
+        await service.get(GetRequest(namespace=b"ns", key=b"key", quorum_read=1))
+
+
+@pytest.mark.tourillon
+async def test_read_rejects_invalid_quorum_and_empty_placement() -> None:
+    service = _service([], _Store(), {})
+
+    with pytest.raises(InvalidQuorumError):
+        service._validate_quorum("read", 0)
+
+    with pytest.raises(NoReplicaAvailableError):
+        await service.get(GetRequest(namespace=b"ns", key=b"key", quorum_read=1))
+
+
+@pytest.mark.tourillon
+def test_select_record_ignores_hints() -> None:
+    owned = _storage_record(b"old", 3)
+    hint = Record(
+        key=_storage_record(b"new", 9).key,
+        value=Value(data=b"new", quorum_write=1),
+        tag=Tag.hint(Tag(kind=TagKind.LIVE), "node-b"),
+    )
+
+    assert StorageService._select_record([None, hint, owned]) == owned
+    assert StorageService._select_record([hint, None]) is None

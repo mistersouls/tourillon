@@ -72,7 +72,7 @@ def _parse_bool(value: str) -> bool:
 
 def _infer_type(value: str) -> Any:
     lowered = value.strip().lower()
-    if lowered in _BOOL_TRUE | _BOOL_FALSE:
+    if lowered in {"true", "false"}:
         return _parse_bool(value)
 
     if _looks_like_int(value):

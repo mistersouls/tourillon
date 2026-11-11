@@ -54,7 +54,7 @@ def _member(node_id: str, *, epoch: int) -> dict[str, object]:
         "peer_address": f"127.0.0.1:{4000 + epoch}",
         "phase": "ready",
         "epoch": epoch,
-        "tokens": [epoch, epoch + 100],
+        "tokens": [f"{epoch:x}", f"{epoch + 100:x}"],
     }
 
 

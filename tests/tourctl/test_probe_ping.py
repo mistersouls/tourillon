@@ -27,7 +27,12 @@ from tourctl.core.probe import _probe_error_message, ping_probe
 from tourillon.core.config import ClientConfigGenerator
 from tourlib.adapter import CryptographyMtlsAdapter, MsgPackSerializer, TomlPersistence
 from tourlib.envelope import Envelope, replay_envelope
-from tourlib.exceptions import ProtocolError, ResponseError, ValidationError
+from tourlib.exceptions import (
+    ProtocolError,
+    ResponseError,
+    UnknownContextError,
+    ValidationError,
+)
 
 
 async def _build_tourconf(
@@ -176,8 +181,8 @@ async def test_probe_ping_reports_connection_refusal_clearly(tmp_path: Path) -> 
 @pytest.mark.parametrize(
     ("exc", "context_name", "expected"),
     [
-        (KeyError("clusters.default"), None, "Missing client configuration entry"),
-        (KeyError("prod"), "prod", "Unknown client context 'prod'"),
+        (KeyError("clusters.default"), None, "Missing expected entry"),
+        (UnknownContextError("prod"), "prod", "Unknown client context 'prod'"),
         (ValidationError("bad table"), None, "Invalid Tourillon client configuration"),
         (ValueError("bad endpoint"), None, "Invalid Tourillon client configuration"),
         (

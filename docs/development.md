@@ -100,9 +100,12 @@ pre-release number. Add `--stage dev`, `--stage a`, `--stage b`, `--stage rc`,
 or `--stage stable` to choose a stage. For example,
 `--bump tag --stage stable` promotes `0.1.0rc2` to `0.1.0`.
 
-There are four project manifests, but `tourlib/pyproject.toml` deliberately
-stays at `0.0.0`: it is an internal virtual workspace dependency, not a
-separately released product. The root metadata project (`tourproject`) tracks
-the greatest of the `tourillon` and `tourctl` versions. `--yes` skips the
-confirmation; `--dry-run` previews the release without running tests or
-changing files.
+The bundle builder and installers currently accept stable and `.devN` versions,
+but not `aN`, `bN`, or `rcN`. Do not publish those stages until the bundle
+version validation supports them; see [backlog item D7](backlog.md).
+
+The workspace also includes `tourclient` and `tourlib`, whose manifests stay
+at `0.0.0` and are not bumped by the release helper. The root metadata project
+(`tourproject`) tracks the greatest of the `tourillon` and `tourctl` versions.
+`--yes` skips the confirmation; `--dry-run` previews the release without
+running tests or changing files.
