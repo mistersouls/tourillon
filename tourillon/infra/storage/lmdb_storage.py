@@ -14,12 +14,11 @@
 
 import asyncio
 import builtins
-import time
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, List
+from typing import Any
 
 import lmdb
 
@@ -126,7 +125,7 @@ class LmdbOperation:
         start: bytes | None = None,
         limit: int = 128,
         reverse: bool = False,
-    ) -> List[KVRef]:
+    ) -> list[KVRef]:
         if limit <= 0:
             return []
 
@@ -160,7 +159,7 @@ class LmdbOperation:
         start: bytes | None = None,
         limit: int | None = None,
         reverse: bool = False,
-    ) -> List[KVPair]:
+    ) -> list[KVPair]:
         if limit is not None and limit <= 0:
             return []
 
@@ -196,7 +195,7 @@ class LmdbOperation:
         values = self.delete_many([KeyList(ref.keyspace, [ref.key])])
         return values[0] if values else None
 
-    def get_many(self, refs: Iterable[KeyList]) -> List[KVPair]:
+    def get_many(self, refs: Iterable[KeyList]) -> builtins.list[KVPair]:
         results = []
 
         for ref in refs:
@@ -307,7 +306,7 @@ class LmdbTransaction(Transaction):
         self._items: list[Task] = []
         self._failure: StorageError | None = None
 
-    async def results(self) -> List[Any]:
+    async def results(self) -> list[Any]:
         return await self.resolve()
 
     def exists(self, ref: KVRef) -> Result[bool]:
@@ -336,7 +335,7 @@ class LmdbTransaction(Transaction):
         start: bytes | None = None,
         limit: int = 128,
         reverse: bool = False,
-    ) -> Result[List[KVRef]]:
+    ) -> Result[list[KVRef]]:
         return self._enqueue(
             self._op.keys,
             keyspace,
@@ -353,7 +352,7 @@ class LmdbTransaction(Transaction):
         start: bytes | None = None,
         limit: int | None = None,
         reverse: bool = False,
-    ) -> Result[List[KVPair]]:
+    ) -> Result[list[KVPair]]:
         return self._enqueue(
             self._op.list,
             keyspace,
@@ -369,7 +368,7 @@ class LmdbTransaction(Transaction):
     def delete(self, ref: KVRef) -> Result[KVPair | None]:
         return self._enqueue(self._op.delete, ref)
 
-    def get_many(self, refs: Iterable[KeyList]) -> Result[List[KVPair]]:
+    def get_many(self, refs: Iterable[KeyList]) -> Result[builtins.list[KVPair]]:
         return self._enqueue(self._op.get_many, refs)
 
     def put_many(

@@ -146,7 +146,7 @@ class ViewTracker:
                 generation = await asyncio.wait_for(
                     self._topologymgr.wait_for_change(generation), timeout=wait
                 )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 return changes, wait < self._settle_quiet
 
             changes += 1

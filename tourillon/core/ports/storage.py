@@ -13,9 +13,9 @@
 # limitations under the License.
 
 import builtins
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
-from typing import Any, Protocol, List, Iterable
+from typing import Any, Protocol
 
 from tourillon.core.models.config import StorageConfig
 from tourillon.core.models.storageschema import KeyList, Keyspace, KVList, KVPair, KVRef
@@ -24,7 +24,7 @@ from tourlib.models.types import SupportsBytes
 
 
 class Transaction(Protocol):
-    async def results(self) -> List[Any]:
+    async def results(self) -> list[Any]:
         """Wait for the transaction operations to complete and return the results."""
 
     def exists(self, ref: KVRef) -> Result[bool]:
@@ -48,7 +48,7 @@ class Transaction(Protocol):
         start: bytes | None = None,
         limit: int = 128,
         reverse: bool = False,
-    ) -> Result[List[KVRef]]:
+    ) -> Result[list[KVRef]]:
         """Get a bounded page of KVRef without materializing values."""
 
     def list(
@@ -58,7 +58,7 @@ class Transaction(Protocol):
         start: bytes | None = None,
         limit: int | None = None,
         reverse: bool = False,
-    ) -> Result[List[KVPair]]:
+    ) -> Result[list[KVPair]]:
         """Get a bounded page of KVPair matching the given criteria."""
 
     def put(self, kv: KVPair, overwrite: bool = True) -> Result[bool]:
@@ -70,7 +70,7 @@ class Transaction(Protocol):
         Returns the deleted KVPair if it existed, otherwise None.
         """
 
-    def get_many(self, refs: Iterable[KeyList]) -> Result[List[KVPair]]:
+    def get_many(self, refs: Iterable[KeyList]) -> Result[builtins.list[KVPair]]:
         """Get multiple key-value pairs by their references."""
 
     def put_many(
@@ -80,7 +80,7 @@ class Transaction(Protocol):
 
     def delete_many(
         self, refs: Iterable[KeyList]
-    ) -> Result[List[KVPair | None]]:
+    ) -> Result[builtins.list[KVPair | None]]:
         """
         Delete multiple key-value pairs from the storage by their references.
         Returns a list of deleted KVPairs if they existed, otherwise None

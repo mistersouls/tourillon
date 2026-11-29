@@ -16,11 +16,11 @@ import hashlib
 from dataclasses import dataclass
 
 from tourillon.core.models.storageschema import (
-    Pid,
     Key,
     Keyspace,
-    MetaKind,
     KVPair,
+    MetaKind,
+    Pid,
     RawPrefix,
 )
 from tourlib.utils import BytesWalker

@@ -13,12 +13,13 @@
 # limitations under the License.
 
 import hashlib
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
-from typing import Any, Iterable, Self
+from typing import Any, Self
 
-from tourlib.models.ts import HLCTimestamp, WALL_MS_SIZE
-from tourlib.models.version import Address, Version, Meta
+from tourlib.models.ts import WALL_MS_SIZE, HLCTimestamp
+from tourlib.models.version import Address, Meta, Version
 from tourlib.utils.buffer import BytesWalker
 from tourlib.validation import validate_node_id_size
 
@@ -52,7 +53,6 @@ class KVPair:
     def item(self) -> tuple[bytes, bytes]:
         """Return a tuple of (key, value)."""
         return self.key, self.value
-
 
 
 @dataclass(frozen=True, slots=True, order=True, eq=True)
@@ -141,14 +141,16 @@ class PartitionTime:
     def from_bytes(cls, b: bytes) -> "PartitionTime":
         """Create a PartitionTime instance from a bytes representation."""
         if len(b) != PID_SIZE + WALL_MS_SIZE:
-            raise ValueError(f"Expected {PID_SIZE + WALL_MS_SIZE} bytes, got {len(b)} bytes")
+            raise ValueError(
+                f"Expected {PID_SIZE + WALL_MS_SIZE} bytes, got {len(b)} bytes"
+            )
 
         walker = BytesWalker(b)
         pid = Pid.walk(walker)
         wall_ms = walker.read_int(WALL_MS_SIZE, "wall_ms")
         return cls(pid=pid, wall_ms=wall_ms)
 
-    def key(self) -> Key:
+    def key(self) -> "Key":
         address = Address(key=b"", namespace=b"")
         ts = HLCTimestamp(wall_ms=self.wall_ms, counter=0, node_id="")
         return Key(pid=self.pid, address=address, ts=ts)
@@ -581,18 +583,14 @@ class Record(KeyTag):
             raise ValueError("Keyspace must be either LOGS or TAGS")
 
         value = self.value.to_bytes() if ks == Keyspace.LOGS else self.tag.to_bytes()
-        return KVPair(
-            key=self.key.to_bytes(ks),
-            value=value,
-            keyspace=ks
-        )
+        return KVPair(key=self.key.to_bytes(ks), value=value, keyspace=ks)
 
     def version(self) -> Version:
         """Return a Version representation of the Record."""
         return Version(
             address=self.key.address,
             data=self.value.data,
-            meta=Meta(ts=self.key.ts, quorum_write=self.value.quorum_write)
+            meta=Meta(ts=self.key.ts, quorum_write=self.value.quorum_write),
         )
 
     def size(self) -> int:
@@ -645,7 +643,9 @@ class ObligationPrefix:
     def to_bytes(self) -> bytes:
         if self.target is None:
             return MetaKind.OBLIGATION.value
-        return MetaKind.OBLIGATION.value + self._length_prefixed(self.target.encode("utf-8"))
+        return MetaKind.OBLIGATION.value + self._length_prefixed(
+            self.target.encode("utf-8")
+        )
 
     @classmethod
     def from_bytes(cls, b: bytes) -> "ObligationPrefix":
@@ -659,7 +659,6 @@ class ObligationPrefix:
             return cls(target=target)
 
         return cls()
-
 
     @staticmethod
     def _length_prefixed(value: bytes) -> bytes:
@@ -678,7 +677,6 @@ class ObligationPrefix:
 class Obligation:
     target: str
     key: Key
-
 
     @property
     def ts(self) -> HLCTimestamp:

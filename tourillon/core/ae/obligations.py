@@ -14,8 +14,7 @@
 
 import asyncio
 from collections import OrderedDict
-from itertools import batched
-from typing import Iterable
+from collections.abc import Iterable
 
 from tourillon.core.models.storageschema import Obligation
 
@@ -110,7 +109,7 @@ class ObligationQueue:
 
         try:
             await asyncio.wait_for(self._wake.wait(), timeout=timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return
 
     async def wait_idle(self) -> None:

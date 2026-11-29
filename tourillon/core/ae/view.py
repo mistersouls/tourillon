@@ -14,8 +14,8 @@
 
 import hashlib
 from bisect import bisect_left
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Iterable
 
 from tourillon.core.gossip.topology import Topology
 from tourillon.core.models.member import MemberPhase
