@@ -57,6 +57,14 @@ class JoinError(Exception):
         self.error = error
 
 
+class DrainError(Exception):
+    """Raised when a node cannot begin or complete a drain."""
+
+    def __init__(self, error: str) -> None:
+        super().__init__(error)
+        self.error = error
+
+
 class StoreOperationError(Exception):
     """Raised when a distributed store operation fails across one or more peers."""
 
@@ -166,21 +174,17 @@ class NoReplicaAvailableError(StoreOperationError):
 
 
 class InvalidQuorumError(StoreOperationError):
-    """Raised when a request asks for a quorum the store cannot record.
-
-    The requested durability is persisted with the version, in a single byte,
-    so a quorum outside that range has no storable meaning and is refused
-    before anything is written.
-    """
+    """Raised when a quorum exceeds the supported or configured range."""
 
     code = "invalid_quorum"
 
-    def __init__(self, operation: str, quorum: int) -> None:
+    def __init__(self, operation: str, quorum: int, maximum: int = MAX_QUORUM) -> None:
         self.quorum = quorum
+        self.maximum = maximum
         self._set_details(
             operation,
             (),
-            f"{operation}: quorum {quorum} is out of range [1, {MAX_QUORUM}]",
+            f"{operation}: quorum {quorum} is out of range [1, {maximum}]",
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -225,21 +229,63 @@ class VersionNotFoundError(StoreOperationError):
         return {**super().to_dict(), "token": self.token}
 
 
-class ProcessError(Exception):
-    """
-    Halt the process due to a critical error that cannot be recovered from.
-    """
-
-
-class TransferError(Exception):
-    """
-    Raised when there is an error during
-    the transfer process of the node.
-    """
-
-
 class DataStorageError(Exception):
     """
     Raised when there is an error during
     the data storage process of the node.
     """
+
+
+class AntiEntropyRejectError(Exception):
+    """A data anti-entropy request refused by its responder.
+
+    ``code`` is machine-readable so the initiator can react without parsing
+    text: ``stale_view`` and ``not_replica`` mean the two nodes disagree on who
+    holds the requested partitions (wait for the ring to converge), ``busy``
+    and ``not_ready`` mean the responder declines work for now and
+    ``retry_after`` seconds is a hint for the next attempt, ``invalid`` means
+    the request itself is malformed.
+    """
+
+    STALE_VIEW = "stale_view"
+    NOT_REPLICA = "not_replica"
+    BUSY = "busy"
+    NOT_READY = "not_ready"
+    INVALID = "invalid"
+
+    def __init__(self, code: str, reason: str = "", retry_after: float = 0.0) -> None:
+        super().__init__(reason or code)
+        self.code = code
+        self.reason = reason or code
+        self.retry_after = max(0.0, float(retry_after))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "reason": self.reason,
+            "retry_after": self.retry_after,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "AntiEntropyRejectError":
+        if not isinstance(data, dict):
+            return cls(cls.INVALID, "malformed reject payload")
+
+        retry_after = data.get("retry_after", 0.0)
+
+        if not isinstance(retry_after, int | float) or isinstance(retry_after, bool):
+            retry_after = 0.0
+
+        return cls(
+            code=str(data.get("code", cls.INVALID)),
+            reason=str(data.get("reason", "")),
+            retry_after=retry_after,
+        )
+
+
+class ViewChangedError(Exception):
+    """The used replica view is no longer current."""
+
+
+class BudgetSpentError(Exception):
+    """The session reached its per-cycle work budget."""

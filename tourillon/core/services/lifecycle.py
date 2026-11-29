@@ -14,30 +14,40 @@
 
 import asyncio
 import contextlib
+import contextvars
 import ssl
+from collections.abc import Coroutine
+from itertools import chain
 from pathlib import Path
+from typing import Any
 
+from tourillon.core.ae.reconciler import AeReconciler
 from tourillon.core.config import TourillonConfig
-from tourillon.core.exceptions import BootstrapError, JoinError, StartupError
+from tourillon.core.exceptions import (
+    BootstrapError,
+    DrainError,
+    JoinError,
+    StartupError,
+)
 from tourillon.core.gossip.bootstrapper import GossipBootstrapper
 from tourillon.core.gossip.gossiper import Gossiper, GossipStats
-from tourillon.core.gossip.topology import TopologyManager
+from tourillon.core.gossip.registry import MemberRegistry
+from tourillon.core.gossip.topology import RING_PHASES, TopologyManager
 from tourillon.core.log import logger
 from tourillon.core.models.member import Member, MemberPhase
 from tourillon.core.models.state import NodeState
 from tourillon.core.partition.partitioner import Partitioner
 from tourillon.core.peer.pool import PeerPool
 from tourillon.core.ports import Telemetry
-from tourillon.core.ports.storage import Storage
-from tourillon.core.replay.hint import HintReplayer
-from tourillon.core.spaces.ring import Ring
-from tourillon.core.transfer.runner import TransferRunner
+from tourillon.core.storage.local import LocalStore
 from tourillon.core.transports.dispatcher import Dispatcher
 from tourillon.core.transports.server import EnvelopeServer
 from tourlib import Serializer, ValidationError
 from tourlib.constant import NODE_STATE_FILENAME
 from tourlib.helpers import parse_bind
 from tourlib.port import Persistence
+
+DRAIN_SEED_LIMIT = 3
 
 
 class NodeLifecycle:
@@ -53,12 +63,13 @@ class NodeLifecycle:
         peer_pool: PeerPool,
         topologymgr: TopologyManager,
         partitioner: Partitioner,
-        storage: Storage,
+        local_store: LocalStore,
         gossip_stats: GossipStats,
         telemetry: Telemetry,
     ) -> None:
         self._config = config
         self._persistence = persistence
+        self._local_store = local_store
         self._topologymgr = topologymgr
         self._partitioner = partitioner
         self._serializer = serializer
@@ -66,12 +77,6 @@ class NodeLifecycle:
         self._tls_client = tls_client
         self._gossip_stats = gossip_stats
         self._telemetry = telemetry
-        self._hint_replayer = HintReplayer(
-            storage=storage,
-            peer_pool=peer_pool,
-            serializer=serializer,
-            total_groups=partitioner.total_groups,
-        )
         self._peer_server = EnvelopeServer(
             name="peer",
             dispatcher=peer_dispatcher,
@@ -93,20 +98,31 @@ class NodeLifecycle:
             serializer=serializer,
             telemetry=telemetry,
         )
-        self._transfer_runner = TransferRunner(
+        self._ae_reconciler = AeReconciler(
             node_id=config.node.id,
+            config=config.placement.antientropy,
             replication_factor=config.placement.replication_factor,
-            partitioner=partitioner,
-            peer_pool=peer_pool,
-            serializer=serializer,
-            storage=storage,
+            local_store=self._local_store,
+            partitioner=self._partitioner,
+            topologymgr=topologymgr,
+            peer_pool=self._peer_pool,
+            serializer=self._serializer,
+            telemetry=self._telemetry,
         )
 
         self._state_file = Path(self._config.storage.data_dir) / NODE_STATE_FILENAME
         self._join_task: asyncio.Task[None] | None = None
-        self._join_lock = asyncio.Lock()
+        self._drain_task: asyncio.Task[None] | None = None
+        self._membership_lock = asyncio.Lock()
         self._peer_started = False
         self._client_started = False
+
+    @property
+    def ae_reconciler(self) -> AeReconciler:
+        return self._ae_reconciler
+
+    def relay_gossip(self, members: list[Member], hop_limit: int, sender: str) -> None:
+        self._gossiper.relay(members, hop_limit, sender)
 
     async def start(self, seeds: list[str] | None = None) -> None:
         logger.info("Starting node lifecycle for '%s'", self._config.node.id)
@@ -133,7 +149,12 @@ class NodeLifecycle:
     async def stop(self) -> None:
         logger.info("Stopping node lifecycle for '%s'", self._config.node.id)
         await self._stop_client()
-        await self._hint_replayer.stop()
+
+        if self.is_draining():
+            assert self._drain_task is not None
+            self._drain_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._drain_task
 
         if self.is_joining():
             assert self._join_task is not None
@@ -143,18 +164,28 @@ class NodeLifecycle:
 
         await self._gossiper.stop()
         await self._stop_peer()
+        await self._ae_reconciler.stop()
         logger.info("Node lifecycle stopped for '%s'", self._config.node.id)
 
     def is_joining(self) -> bool:
         return self._join_task is not None and not self._join_task.done()
 
+    def is_draining(self) -> bool:
+        return self._drain_task is not None and not self._drain_task.done()
+
     async def join(self, seeds: list[str] | None = None) -> None:
-        async with self._join_lock:
+        async with self._membership_lock:
             if self.is_joining():
                 logger.warning("Join operation already in progress")
                 raise JoinError("Join operation already in progress.")
 
             state = await self._load_state()
+            if state.phase not in (MemberPhase.IDLE, MemberPhase.FAILED):
+                raise JoinError(
+                    f"Cannot join node in phase '{state.phase.value}'; "
+                    "must be 'idle' or 'failed'."
+                )
+
             effective_seeds = seeds or state.seeds or self._config.node.seeds or []
             if not effective_seeds:
                 logger.error(
@@ -177,12 +208,64 @@ class NodeLifecycle:
                 self._perform_join(joining_state), name="node-join"
             )
 
-    async def leave(self) -> None:
-        raise NotImplementedError("Leave operation is not implemented yet.")
+    async def drain(self) -> None:
+        """Acknowledge an explicit drain request; completion is announced as IDLE."""
+        async with self._membership_lock:
+            if self.is_joining():
+                raise DrainError("Cannot drain while a join operation is in progress.")
+
+            if self.is_draining():
+                raise DrainError("Drain operation already in progress.")
+
+            state = await self._load_state()
+            if state.phase != MemberPhase.READY:
+                raise DrainError(
+                    f"Cannot drain node in phase '{state.phase.value}'; must be 'ready'."
+                )
+
+            topology = await self._topologymgr.snapshot()
+            if not len(topology.ring.drop_nodes({state.node_id})):
+                raise DrainError("Cannot drain without another node on the ring.")
+
+            state = await self._transition_to(
+                state,
+                MemberPhase.DRAINING,
+                with_seeds=self._drain_seeds(state, topology.registry),
+            )
+            await self._publish_state(state)
+            logger.info(
+                "Drain requested for node '%s'; writes are refused from now on",
+                state.node_id,
+            )
+            self._drain_task = _background_task(
+                self._perform_drain(state), name="node-drain"
+            )
 
     def _generate_tokens(self) -> tuple[str, ...]:
         count = self._config.node.size.to_value()
         return tuple(hex(token) for token in self._partitioner.space.position(count))
+
+    def _drain_seeds(self, state: NodeState, registry: MemberRegistry) -> list[str]:
+        ready = (
+            member.peer_address
+            for member in registry
+            if member.node_id != state.node_id and member.phase is MemberPhase.READY
+        )
+        others = (
+            member.peer_address
+            for member in registry
+            if member.node_id != state.node_id
+            and member.phase in RING_PHASES
+            and member.phase is not MemberPhase.READY
+        )
+        seeds: list[str] = []
+        for address in chain(ready, state.seeds, others):
+            if address != self._config.server_peer.advertise and address not in seeds:
+                seeds.append(address)
+                if len(seeds) == DRAIN_SEED_LIMIT:
+                    break
+
+        return seeds
 
     async def _load_state(self) -> NodeState:
         raw_state = await self._persistence.load(self._state_file)
@@ -219,83 +302,57 @@ class NodeLifecycle:
 
         await self._peer_pool.start()
         await self._gossiper.start()
-        member = await self._publish_state(state)
-        synced = await self._sync_full(state)
-        ready = False
+        await self._publish_state(state)
 
-        if synced:
-            logger.info("Re-synced cluster membership successfully")
-            success, failed = await self._run_transfers(member)
-
-            if failed:
-                logger.error(
-                    "Data transfer failed for %d partitions; node will transition to FAILED",
-                    len(failed),
-                )
-                final = await self._transition_to(state, MemberPhase.FAILED)
-            else:
-                logger.info(
-                    "Data transfer completed successfully for %d partitions",
-                    len(success),
-                )
-                final = await self._transition_to(state, MemberPhase.READY)
-                await self._start_client()
-                ready = True
-        else:
-            final = await self._transition_to(state, MemberPhase.FAILED)
-
-        await self._publish_state(final)
-        if not ready:
-            logger.error("Join operation failed; node transitioned to FAILED phase")
+        if not await self._sync_full(state):
+            failed = await self._transition_to(state, MemberPhase.FAILED)
+            await self._publish_state(failed)
+            logger.error(
+                "gossip.bootstrap failed node=%s transitioned to phase=%s",
+                failed.node_id,
+                failed.phase.value,
+            )
+            await self._ae_reconciler.stop()
             await self._gossiper.stop()
             return
 
-        await self._hint_replayer.start()
+        await self._publish_state(state)
+        await self._ae_reconciler.start()
 
-    async def _run_transfers(self, member: Member) -> tuple[list[str], list[str]]:
-        """Run the join transfers, re-planning them on every ring change until they settle.
-
-        Transfers that settled before a re-plan are awaited again, so the
-        result always covers the latest plan. Cancelling the join cancels the
-        transfers: their staged data is kept and resumed by the next attempt.
-        """
-        topology = await self._topologymgr.snapshot()
-        current_ring = topology.ring
-        transfer = asyncio.create_task(
-            self._transfer_runner.run(
-                current_ring, current_ring.add_vnodes(member.vnodes)
-            ),
-            name="transfer-run",
-        )
-        ring_change: asyncio.Task[Ring] | None = None
         try:
-            while True:
-                next_ring_change = asyncio.create_task(
-                    self._topologymgr.wait_for_ring_change(current_ring.serial()),
-                    name="wait-for-ring-change",
-                )
-                ring_change = next_ring_change
-                await asyncio.wait(
-                    (transfer, next_ring_change), return_when=asyncio.FIRST_COMPLETED
-                )
-                if not ring_change.done():
-                    return transfer.result()
+            await self._ae_reconciler.sync_in()
+            synced = True
+        except Exception as exc:
+            logger.exception("ae.sync_in failed: %s", exc)
+            synced = False
 
-                current_ring = ring_change.result()
-                logger.info("Ring changed during join; updating transfer plan")
-                await self._transfer_runner.apply(
-                    current_ring, current_ring.add_vnodes(member.vnodes)
-                )
-                if transfer.done():
-                    transfer = asyncio.create_task(
-                        self._transfer_runner.wait(), name="transfer-wait"
-                    )
-        finally:
-            if ring_change is not None:
-                ring_change.cancel()
-            if not transfer.done():
-                transfer.cancel()
-                await self._transfer_runner.cancel()
+        if not synced:
+            failed = await self._transition_to(state, MemberPhase.FAILED)
+            await self._publish_state(failed)
+            await self._ae_reconciler.stop()
+            await self._gossiper.stop()
+            return
+
+        logger.info("ae.sync_in reached for node=%s", state.node_id)
+        ready = await self._transition_to(state, MemberPhase.READY)
+        await self._start_client()
+        await self._publish_state(ready)
+
+    async def _perform_drain(self, state: NodeState) -> None:
+        assert state.phase == MemberPhase.DRAINING
+
+        try:
+            await self._ae_reconciler.sync_out()
+            await self._stop_client()
+            idle = await self._transition_to(state, MemberPhase.IDLE)
+            await self._publish_state(idle)
+            await self._ae_reconciler.stop()
+        except Exception as exc:
+            logger.exception(
+                "Drain failed for node=%s; node remains DRAINING. Reason: %s",
+                state.node_id,
+                exc,
+            )
 
     async def _publish_state(self, state: NodeState) -> Member:
         member = Member(
@@ -318,7 +375,7 @@ class NodeLifecycle:
         await self._gossiper.start()
         await self._publish_state(ready_state)
         await self._start_client()
-        await self._hint_replayer.start()
+        await self._ae_reconciler.start()
 
     async def _startup_idle(
         self, state: NodeState, seeds: list[str] | None = None
@@ -350,7 +407,7 @@ class NodeLifecycle:
                 node["seeds"] = seeds
                 state = NodeState.from_document(document)
 
-        async with self._join_lock:
+        async with self._membership_lock:
             await self._perform_join(state)
 
     async def _startup_ready(
@@ -368,6 +425,22 @@ class NodeLifecycle:
 
     async def _startup_draining(self) -> None:
         await self._start_peer()
+        state = await self._load_state()
+        await self._peer_pool.start()
+
+        if state.seeds and not await self._sync_full(state):
+            logger.error(
+                "Cannot resume drain before membership sync for '%s'", state.node_id
+            )
+            return
+
+        await self._gossiper.start()
+        await self._publish_state(state)
+        await self._start_client()
+        await self._ae_reconciler.start()
+
+        async with self._membership_lock:
+            await self._perform_drain(state)
 
     async def _startup_failed(self) -> None:
         await self._start_peer()
@@ -482,3 +555,15 @@ class NodeLifecycle:
                 self._state_file,
             )
             return NodeState.from_document(document)
+
+
+def _background_task(
+    coro: Coroutine[Any, Any, None], *, name: str
+) -> asyncio.Task[None]:
+    """Run a membership operation outside the request that triggered it.
+
+    A join or drain starts long-lived loops (gossip, anti-entropy, listeners)
+    that would otherwise inherit the request's context, trace span included,
+    and keep that trace growing for the life of the node.
+    """
+    return asyncio.create_task(coro, name=name, context=contextvars.Context())

@@ -16,9 +16,10 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from tourillon.bootstrap.deps import get_manager, peer_dispatcher
+from tourillon.core.exceptions import DrainError, JoinError
 from tourlib.envelope import Envelope, replay_envelope
 from tourlib.models.inspect import NodeInspectRequest
-from tourlib.models.node import JoinRequest
+from tourlib.models.node import DrainRequest, JoinRequest
 
 dispatcher = peer_dispatcher()
 
@@ -41,14 +42,60 @@ async def inspect(request: Envelope) -> AsyncIterator[Envelope]:
 async def join(request: Envelope) -> AsyncIterator[Envelope]:
     manager = get_manager()
     serializer = manager.serializer
-    data: dict[str, Any] = serializer.decode(request.payload)
-    join_req = JoinRequest(**data)
+    try:
+        join_req = JoinRequest.from_dict(serializer.decode(request.payload))
+    except (ValueError, TypeError) as exc:
+        yield replay_envelope(
+            kind="node.join.reject",
+            request=request,
+            payload=serializer.encode({"message": str(exc)}),
+        )
+        return
+
     seeds = list(join_req.seeds) if join_req.seeds else []
-    await manager.join(seeds)
+    try:
+        await manager.join(seeds)
+    except JoinError as exc:
+        yield replay_envelope(
+            kind="node.join.reject",
+            request=request,
+            payload=serializer.encode({"message": str(exc)}),
+        )
+        return
+
     yield replay_envelope(
         kind="node.join.accept",
         request=request,
-        payload=serializer.encode(
-            {"message": "Join operation is successful triggered."}
-        ),
+        payload=serializer.encode({"message": "Join operation requested."}),
+    )
+
+
+@dispatcher.on("node.drain")
+async def drain(request: Envelope) -> AsyncIterator[Envelope]:
+    manager = get_manager()
+    serializer = manager.serializer
+    try:
+        DrainRequest.from_dict(serializer.decode(request.payload))
+    except (ValueError, TypeError) as exc:
+        yield replay_envelope(
+            kind="node.drain.reject",
+            request=request,
+            payload=serializer.encode({"message": str(exc)}),
+        )
+        return
+
+    try:
+        await manager.drain()
+    except DrainError as exc:
+        yield replay_envelope(
+            kind="node.drain.reject",
+            request=request,
+            payload=serializer.encode({"message": str(exc)}),
+        )
+        return
+
+    yield replay_envelope(
+        kind="node.drain.accept",
+        request=request,
+        payload=serializer.encode({"message": "Drain operation requested."}),
     )

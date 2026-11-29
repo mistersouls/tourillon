@@ -16,11 +16,14 @@ import asyncio
 import ssl
 from collections import defaultdict
 from collections.abc import AsyncIterator, Mapping
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from uuid import uuid4
 
 import pytest
+from opentelemetry.sdk.trace import Span as SdkSpan
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.trace import get_current_span
 
 from tests.helpers import start_envelope_server
 from tourillon.core.ports.telemetry import (
@@ -33,8 +36,96 @@ from tourillon.core.ports.telemetry import (
     Span,
     Telemetry,
 )
+from tourillon.infra.adapter.telemetry.otel_adapter import OpenTelemetryTelemetry
 from tourlib.constant import TRANSPORT_ERROR_KIND
 from tourlib.envelope import Envelope, read_envelope
+
+
+@pytest.mark.tourillon
+async def test_transport_isolates_remote_parents_on_one_connection(
+    mtls_contexts: tuple[ssl.SSLContext, ssl.SSLContext],
+) -> None:
+    server_ssl, client_ssl = mtls_contexts
+    tracer = TracerProvider().get_tracer("test")
+    telemetry = OpenTelemetryTelemetry(tracer=tracer)
+    observed: dict[bytes, tuple[int, int | None]] = {}
+    both_entered = asyncio.Event()
+
+    async def handler(envelope: Envelope) -> AsyncIterator[Envelope]:
+        span = get_current_span()
+        assert isinstance(span, SdkSpan)
+        observed[envelope.payload] = (
+            span.get_span_context().trace_id,
+            span.parent.span_id if span.parent else None,
+        )
+        if len(observed) == 3:
+            both_entered.set()
+        await asyncio.wait_for(both_entered.wait(), timeout=5)
+        yield Envelope(
+            proto_version=envelope.proto_version,
+            schema_id=envelope.schema_id,
+            mode=envelope.mode,
+            correlation_id=envelope.correlation_id,
+            kind="kv.get.accept",
+            payload=envelope.payload,
+        )
+
+    server = await start_envelope_server(
+        {"kv.get": handler}, server_ssl, telemetry=telemetry
+    )
+    reader, writer = await asyncio.open_connection(
+        *server.endpoint, ssl=client_ssl, server_hostname="localhost"
+    )
+    expected: dict[bytes, tuple[int, int]] = {}
+    try:
+        for label in (b"first", b"second"):
+            with tracer.start_as_current_span(label.decode()) as sender:
+                context = telemetry.inject_context()
+                sender_context = sender.get_span_context()
+                expected[label] = (sender_context.trace_id, sender_context.span_id)
+            writer.write(
+                Envelope(
+                    proto_version=1,
+                    schema_id=1,
+                    mode=Envelope.MODE_RPC,
+                    correlation_id=uuid4(),
+                    kind="kv.get",
+                    payload=label,
+                    context=context,
+                ).to_bytes()
+            )
+
+        writer.write(
+            Envelope(
+                proto_version=1,
+                schema_id=1,
+                mode=Envelope.MODE_RPC,
+                correlation_id=uuid4(),
+                kind="kv.get",
+                payload=b"invalid",
+                context=b"invalid",
+            ).to_bytes()
+        )
+        await writer.drain()
+        responses = [
+            await asyncio.wait_for(read_envelope(reader), timeout=5) for _ in range(3)
+        ]
+        assert {response.payload for response in responses} == {
+            b"first",
+            b"second",
+            b"invalid",
+        }
+        assert observed[b"first"] == expected[b"first"]
+        assert observed[b"second"] == expected[b"second"]
+        assert observed[b"invalid"][0] not in {
+            expected[b"first"][0],
+            expected[b"second"][0],
+        }
+        assert observed[b"invalid"][1] is None
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.stop()
 
 
 def _label_key(
@@ -119,14 +210,18 @@ class _SpanContextRecorder(AbstractContextManager[Span]):
         store: list[tuple[str, dict[str, AttributeValue]]],
         name: str,
         attributes: Attributes | None,
+        recorded_spans: list[_SpanRecorder],
     ) -> None:
         self._store = store
         self._name = name
         self._attributes = dict(attributes or {})
+        self._recorded_spans = recorded_spans
 
     def __enter__(self) -> Span:
         self._store.append((self._name, self._attributes))
-        return _SpanRecorder()
+        span = _SpanRecorder()
+        self._recorded_spans.append(span)
+        return span
 
     def __exit__(self, exc_type, exc, tb) -> bool | None:
         _ = exc_type
@@ -150,6 +245,12 @@ class _TelemetryRecorder(Telemetry):
         self._pool_size_permanent = _GaugeMetricRecorder()
         self._pool_size_overflow = _GaugeMetricRecorder()
         self.spans: list[tuple[str, dict[str, AttributeValue]]] = []
+        self.recorded_spans: list[_SpanRecorder] = []
+        self.extracted_contexts: list[bytes] = []
+
+    def extract_context(self, data: bytes) -> AbstractContextManager[None]:
+        self.extracted_contexts.append(data)
+        return nullcontext()
 
     @property
     def protocol_errors_total(self) -> CounterMetric:
@@ -205,7 +306,7 @@ class _TelemetryRecorder(Telemetry):
         *,
         attributes: Mapping[str, AttributeValue] | None = None,
     ) -> AbstractContextManager[Span]:
-        return _SpanContextRecorder(self.spans, name, attributes)
+        return _SpanContextRecorder(self.spans, name, attributes, self.recorded_spans)
 
 
 @pytest.mark.tourillon
@@ -244,6 +345,7 @@ async def test_transport_telemetry_records_nominal_metrics_and_spans(
         correlation_id=uuid4(),
         kind="gossip.ping",
         payload=b"hello",
+        context=b"trace-context",
     )
     writer.write(request.to_bytes())
     await writer.drain()
@@ -258,13 +360,9 @@ async def test_transport_telemetry_records_nominal_metrics_and_spans(
     assert telemetry._connections_closed_total.values[endpoint_key] == 1
     assert telemetry._dispatched_total.values[endpoint_key] == 1
     assert telemetry._in_flight_current.values[endpoint_key] == 0
+    assert telemetry.extracted_contexts == [b"trace-context"]
     span_names = [name for name, _ in telemetry.spans]
-    assert "transport.connection" in span_names
     assert "transport.envelope" in span_names
-    assert any(
-        name == "transport.connection" and attributes.get("endpoint") == "server"
-        for name, attributes in telemetry.spans
-    )
     assert any(
         name == "transport.envelope" and attributes.get("endpoint") == "server"
         for name, attributes in telemetry.spans
@@ -354,5 +452,9 @@ async def test_transport_telemetry_records_handler_error_metric(
 
     endpoint_key = _label_key({"endpoint": "server"})
     assert telemetry._protocol_errors_total.values[endpoint_key] == 1
-    span_names = [name for name, _ in telemetry.spans]
-    assert "transport.envelope.error" in span_names
+    assert [name for name, _ in telemetry.spans] == ["transport.envelope"]
+    span = telemetry.recorded_spans[0]
+    assert len(span.exceptions) == 1
+    assert str(span.exceptions[0]) == "boom"
+    assert len(span.error_descriptions) == 1
+    assert "boom" in span.error_descriptions[0]

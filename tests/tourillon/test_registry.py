@@ -19,6 +19,48 @@ from tourillon.core.models.member import Member, MemberPhase
 
 
 @pytest.mark.tourillon
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("node_id", 1),
+        ("node_id", ""),
+        ("peer_address", None),
+        ("epoch", True),
+        ("epoch", -1),
+        ("epoch", 2**64),
+        ("phase", "unknown"),
+        ("tokens", "1"),
+        ("tokens", ["not-hex"]),
+        ("tokens", ["1" * 33]),
+        ("tokens", [1]),
+    ],
+)
+def test_member_rejects_malformed_fields(field: str, value: object) -> None:
+    data = Member(
+        node_id="node-a",
+        peer_address="127.0.0.1:7001",
+        epoch=1,
+        phase=MemberPhase.READY,
+        tokens=("0x1",),
+    ).to_dict()
+    data[field] = value
+    with pytest.raises(ValueError):
+        Member.from_dict(data)
+
+
+@pytest.mark.tourillon
+def test_member_wire_roundtrip_preserves_valid_fields() -> None:
+    member = Member(
+        node_id="node-a",
+        peer_address="127.0.0.1:7001",
+        epoch=2**64 - 1,
+        phase=MemberPhase.READY,
+        tokens=("0x1", "f" * 32),
+    )
+    assert Member.from_dict(member.to_dict()) == member
+
+
+@pytest.mark.tourillon
 def test_upsert_inserts_new_member_and_get_returns_it() -> None:
     registry = MemberRegistry()
     member = Member(
@@ -26,7 +68,7 @@ def test_upsert_inserts_new_member_and_get_returns_it() -> None:
         peer_address="127.0.0.1:7001",
         epoch=1,
         phase=MemberPhase.JOINING,
-        tokens=(1, 2),
+        tokens=("1", "2"),
     )
 
     changed = registry.upsert(member)
@@ -44,21 +86,21 @@ def test_upsert_rejects_older_or_equal_epoch() -> None:
         peer_address="127.0.0.1:7001",
         epoch=2,
         phase=MemberPhase.READY,
-        tokens=(1, 2),
+        tokens=("1", "2"),
     )
     older = Member(
         node_id="node-a",
         peer_address="127.0.0.1:7001",
         epoch=1,
         phase=MemberPhase.DRAINING,
-        tokens=(1, 2),
+        tokens=("1", "2"),
     )
     same = Member(
         node_id="node-a",
         peer_address="127.0.0.1:7001",
         epoch=2,
         phase=MemberPhase.FAILED,
-        tokens=(1, 2),
+        tokens=("1", "2"),
     )
 
     assert registry.upsert(current) is True
@@ -75,14 +117,14 @@ def test_snapshot_is_independent_copy() -> None:
         peer_address="127.0.0.1:7001",
         epoch=1,
         phase=MemberPhase.JOINING,
-        tokens=(1,),
+        tokens=("1",),
     )
     member_b = Member(
         node_id="node-b",
         peer_address="127.0.0.1:7002",
         epoch=1,
         phase=MemberPhase.READY,
-        tokens=(2,),
+        tokens=("2",),
     )
 
     registry.upsert(member_a)
@@ -102,7 +144,7 @@ def test_registry_iteration_yields_members() -> None:
             peer_address="127.0.0.1:7001",
             epoch=1,
             phase=MemberPhase.JOINING,
-            tokens=(1,),
+            tokens=("1",),
         )
     )
     registry.upsert(
@@ -111,7 +153,7 @@ def test_registry_iteration_yields_members() -> None:
             peer_address="127.0.0.1:7002",
             epoch=1,
             phase=MemberPhase.READY,
-            tokens=(2,),
+            tokens=("2",),
         )
     )
 

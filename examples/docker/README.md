@@ -15,16 +15,26 @@ From this directory:
 docker-compose up --build -d
 ```
 
-The default version is `0.1.0.dev1`. To select another version published for
-both products:
+The default version is `0.1.0.dev3`. The example downloads prebuilt bundles;
+it does not build the applications from this checkout. To select another
+version available for both products:
 
 ```sh
-VERSION=0.1.0.dev1 docker-compose up --build -d
+VERSION=0.1.0.dev3 docker-compose up --build -d
 ```
 
 The `init` service generates certificates and configuration files on the first
 run. Node data and configuration are stored in a persistent volume. Tourctl
 stays running with `cat` so you can use `exec` to run client commands.
+The node may need time to start after Compose returns. Check its readiness
+before running data commands:
+
+```sh
+docker-compose exec tourctl tourctl probe ping client --tourconf /example/tourconf.toml
+```
+
+If the connection is not ready yet, check `docker-compose logs tourillon` and
+retry.
 
 ## Use the client
 
@@ -66,7 +76,3 @@ is not a production configuration. Do not share the volume: it contains
 private keys.
 
 With Compose v2, replace `docker-compose` with `docker compose`.
-
-If you used the earlier `demo` volume, the renamed `example` volume starts
-with new data and certificates. The old volume is not automatically migrated
-or deleted.

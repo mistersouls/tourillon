@@ -17,10 +17,9 @@ Feature: tourctl node commands
     Then the node inspect command exits with zero code
     And the node inspect output includes the running node id
 
-  Scenario: Start a node with tourillon and trigger join with tourctl
+  Scenario: A ready node rejects a repeated join
     Given a CA has been generated for tourctl node commands
     And node and client configs have been generated for a running node command target
     And a tourillon node is running for node commands
     When I run the tourctl node join command against peer endpoint
-    Then the node join command exits with zero code
-    And the node join output confirms the operation was triggered
+    Then the node join command rejects the ready node

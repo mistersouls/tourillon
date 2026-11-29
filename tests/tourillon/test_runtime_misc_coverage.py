@@ -15,6 +15,7 @@
 import asyncio
 import signal
 import ssl
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,6 +25,8 @@ from tests.tourillon.test_lifecycle import _build_config, _DocumentStatePersiste
 from tourillon.core.gossip.bootstrapper import GossipBootstrapper
 from tourillon.core.gossip.topology import TopologyManager
 from tourillon.core.manager import Manager
+from tourillon.core.models.config import ReadRepairConfig
+from tourillon.core.models.gossip import GossipPush
 from tourillon.core.models.member import Member, MemberPhase
 from tourillon.core.partition.partitioner import Partitioner
 from tourillon.core.partition.placement import SimplePlacementStrategy
@@ -34,7 +37,7 @@ from tourillon.core.transports.client import PeerClient
 from tourillon.core.transports.dispatcher import Dispatcher
 from tourlib.adapter import MsgPackSerializer
 from tourlib.envelope import build_envelope
-from tourlib.models.inspect import NodeInspectRequest
+from tourlib.models.inspect import DEFAULT_INSPECT_LIMIT, NodeInspectRequest
 from tourlib.models.ts import HLCTimestamp
 from tourlib.models.version import Address
 
@@ -125,7 +128,7 @@ def _member(node_id: str, epoch: int, phase: MemberPhase, token: int) -> Member:
 
 def _build_manager(tmp_path: Path, storage: _Storage) -> Manager:
     config = _build_config(tmp_path, node_id="manager-node")
-    return Manager(
+    manager = Manager(
         config=config,
         peer_dispatcher=Dispatcher(),
         client_dispatcher=Dispatcher(),
@@ -138,6 +141,61 @@ def _build_manager(tmp_path: Path, storage: _Storage) -> Manager:
         storage_provider=_StorageProvider(storage),
         telemetry_provider=_TelemetryProvider(),
     )
+
+    async def timestamp() -> HLCTimestamp:
+        return storage.latest
+
+    manager._local_store.timestamp = timestamp  # type: ignore[method-assign]  # noqa: SLF001
+    return manager
+
+
+@pytest.mark.tourillon
+async def test_deprecated_read_repair_configuration_does_not_disable_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.tourillon.core.test_storage_service import (
+        _record,
+        _StoreStub,
+        _two_owners,
+    )
+    from tourillon.core.models.storageschema import Obligation, PartitionAddress
+    from tourlib.models.kv import GetRequest
+
+    config = _build_config(tmp_path, node_id="manager-node")
+    config = replace(
+        config,
+        placement=replace(
+            config.placement,
+            read_repair=ReadRepairConfig(enabled=False, concurrency=1, sample_rate=0),
+        ),
+    )
+    monkeypatch.setattr(
+        "tests.tourillon.test_runtime_misc_coverage._build_config",
+        lambda *args, **kwargs: config,
+    )
+    manager = _build_manager(tmp_path, _Storage())
+    store = manager.store
+    addr = Address(namespace=b"ns", key=b"key")
+    winner = _record(addr, wall_ms=9)
+    local = _StoreStub(winner)
+
+    async def preference_list(address: Address):
+        from tests.tourillon.core.test_storage_service import _PlacementStub
+
+        return await _PlacementStub(_two_owners()).preference_list(address)
+
+    async def read_from_target(target: str, address: PartitionAddress):
+        return winner if target == "node-a" else None
+
+    monkeypatch.setattr(store._placement, "preference_list", preference_list)
+    monkeypatch.setattr(store, "_store", local)
+    monkeypatch.setattr(store, "_read_from_target", read_from_target)
+
+    await store.get(GetRequest(namespace=b"ns", key=b"key", quorum_read=2))
+    await store.wait_complete()
+
+    assert local.obligations == [Obligation("node-b", winner.key)]
+    assert store._ae_queue.take(1) == local.obligations
 
 
 @pytest.mark.tourillon
@@ -350,7 +408,6 @@ async def test_manager_start_stop_inspect_join_and_serve_forever(
     assert manager.seeds is None
     assert manager.serializer is not None
     assert manager.gossip is manager._gossip  # noqa: SLF001
-    assert manager.transfer is manager._transfer  # noqa: SLF001
     assert manager.telemetry is manager._telemetry  # noqa: SLF001
     assert manager.store is manager._store  # noqa: SLF001
 
@@ -359,7 +416,7 @@ async def test_manager_start_stop_inspect_join_and_serve_forever(
     assert started == [["seed:9000"]]
 
     infos = [info async for info in manager.inspect(NodeInspectRequest())]
-    assert infos == [{"request": 1024}]
+    assert infos == [{"request": DEFAULT_INSPECT_LIMIT}]
 
     await manager.join(seeds=["seed:9000"])
     assert joins == [["seed:9000"]]
@@ -400,6 +457,62 @@ async def test_manager_serve_forever_stops_after_start_failure(tmp_path: Path) -
         await manager.serve_forever(seeds=["seed:9000"])
 
     assert stopped == [True]
+
+
+@pytest.mark.tourillon
+async def test_manager_cancels_pending_start_before_shutdown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    manager = _build_manager(tmp_path, _Storage())
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    stopped = asyncio.Event()
+    signals: list[asyncio.Event] = []
+
+    async def blocked_start(*, seeds=None) -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    async def fake_stop() -> None:
+        assert cancelled.is_set()
+        stopped.set()
+
+    manager.start = blocked_start  # type: ignore[method-assign]
+    manager.stop = fake_stop  # type: ignore[method-assign]
+    monkeypatch.setattr(manager, "_install_signal_handlers", signals.append)
+    serving = asyncio.create_task(manager.serve_forever())
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        signals[0].set()
+        await asyncio.wait_for(serving, 1)
+        assert stopped.is_set()
+    finally:
+        if not serving.done():
+            serving.cancel()
+        await asyncio.gather(serving, return_exceptions=True)
+
+
+@pytest.mark.tourillon
+async def test_manager_routes_gossip_relay_to_lifecycle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    manager = _build_manager(tmp_path, _Storage())
+    forwarded: list[tuple[list[Member], int, str]] = []
+    monkeypatch.setattr(
+        manager._lifecycle._gossiper,
+        "relay",
+        lambda members, hops, sender: forwarded.append((members, hops, sender)),
+    )
+    member = _member("node-b", 10, MemberPhase.READY, 20)
+    push = GossipPush(sender="node-c", hop_limit=3, members=[member])
+
+    await manager.gossip.accept(push)
+    await manager.gossip.accept(push)
+
+    assert forwarded == [([member], 2, "node-c")]
 
 
 @pytest.mark.tourillon
@@ -458,6 +571,11 @@ async def test_manager_serve_forever_handles_keyboard_interrupt_fallback(
 
     manager.start = fake_start  # type: ignore[method-assign]
     manager.stop = fake_stop  # type: ignore[method-assign]
+
+    async def started(event, seeds) -> bool:
+        return True
+
+    monkeypatch.setattr(manager, "_start_or_stop", started)
     monkeypatch.setattr(asyncio.Event, "wait", interrupted_wait)
     monkeypatch.setattr(
         manager, "_install_signal_handlers", lambda event: None, raising=False

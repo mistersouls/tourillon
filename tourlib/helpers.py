@@ -23,7 +23,10 @@ def parse_bind(endpoint: str) -> tuple[str, int]:
     host, sep, port_text = endpoint.rpartition(":")
     if sep == "" or not host or not port_text.isdigit():
         raise ValueError(f"invalid endpoint format: {endpoint}")
-    return host, int(port_text)
+    port = int(port_text)
+    if port > 65535:
+        raise ValueError(f"invalid endpoint port: {endpoint}")
+    return host, port
 
 
 def scan(package: str):

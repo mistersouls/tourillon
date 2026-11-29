@@ -12,13 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Awaitable, Callable, Mapping
-from contextlib import AbstractContextManager
+import struct
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 
+from opentelemetry import trace as otel_trace
 from opentelemetry.metrics import Counter, Meter, UpDownCounter
+from opentelemetry.trace import (
+    NonRecordingSpan,
+    SpanContext,
+    Status,
+    StatusCode,
+    TraceFlags,
+    Tracer,
+)
 from opentelemetry.trace import Span as _OtelSpan
-from opentelemetry.trace import Status, StatusCode, Tracer
 
 from tourillon.core.ports.telemetry import (
     Attributes,
@@ -33,6 +42,43 @@ from tourillon.core.ports.telemetry import (
 from tourillon.core.telemetry import build_noop_telemetry
 
 _AttributesKey = tuple[tuple[str, AttributeValue], ...]
+_TRACE_CONTEXT_V1 = 0x01
+_TRACE_CONTEXT = struct.Struct(">B 16s 8s B")
+
+
+def encode_trace_context() -> bytes:
+    """Encode the current sampled span, or return empty bytes."""
+    span_context = otel_trace.get_current_span().get_span_context()
+    if not span_context.is_valid or not span_context.trace_flags.sampled:
+        return b""
+
+    return _TRACE_CONTEXT.pack(
+        _TRACE_CONTEXT_V1,
+        span_context.trace_id.to_bytes(16, "big"),
+        span_context.span_id.to_bytes(8, "big"),
+        int(span_context.trace_flags),
+    )
+
+
+def decode_trace_context(data: bytes) -> SpanContext | None:
+    """Decode a versioned binary trace context."""
+    if len(data) != _TRACE_CONTEXT.size or data[0] != _TRACE_CONTEXT_V1:
+        return None
+
+    _, trace_id, span_id, flags = _TRACE_CONTEXT.unpack(data)
+    span_context = SpanContext(
+        trace_id=int.from_bytes(trace_id, "big"),
+        span_id=int.from_bytes(span_id, "big"),
+        is_remote=True,
+        trace_flags=TraceFlags(flags),
+    )
+    return span_context if span_context.is_valid else None
+
+
+@contextmanager
+def _parent(span: _OtelSpan) -> Iterator[None]:
+    with otel_trace.use_span(span):
+        yield
 
 
 def _normalize_attributes(attributes: Attributes | None) -> _AttributesKey:
@@ -315,6 +361,41 @@ class OpenTelemetryTelemetry(Telemetry):
             description="Total FAILED announcements emitted through gossip hot path.",
         )
 
+    @property
+    def ae_sessions_total(self) -> CounterMetric:
+        return self._counter_metric(
+            name="ae_sessions_total",
+            description="Total anti-entropy sessions initiated.",
+        )
+
+    @property
+    def ae_versions_total(self) -> CounterMetric:
+        return self._counter_metric(
+            name="ae_versions_total",
+            description="Versions copied by anti-entropy sessions, by direction.",
+        )
+
+    @property
+    def ae_bytes_total(self) -> CounterMetric:
+        return self._counter_metric(
+            name="ae_bytes_total",
+            description="Value bytes copied by anti-entropy sessions, by direction.",
+        )
+
+    @property
+    def ae_sweeps_total(self) -> CounterMetric:
+        return self._counter_metric(
+            name="ae_sweeps_total",
+            description="Anti-entropy sweeps, by outcome.",
+        )
+
+    @property
+    def ae_obligations_total(self) -> CounterMetric:
+        return self._counter_metric(
+            name="ae_obligations_total",
+            description="Replication obligations, by action.",
+        )
+
     def start_span(
         self,
         name: str,
@@ -324,6 +405,22 @@ class OpenTelemetryTelemetry(Telemetry):
         if self._tracer is None:
             return self._noop_telemetry.start_span(name, attributes=attributes)
         return _SpanContext(self._tracer, name, attributes=attributes)
+
+    def inject_context(self) -> bytes:
+        if self._tracer is None:
+            return b""
+
+        return encode_trace_context()
+
+    def extract_context(self, data: bytes) -> AbstractContextManager[None]:
+        if self._tracer is None:
+            return nullcontext()
+
+        span_context = decode_trace_context(data)
+        if span_context is None:
+            return _parent(otel_trace.INVALID_SPAN)
+
+        return _parent(NonRecordingSpan(span_context))
 
     async def close(self) -> None:
         if self._close_hook is not None:

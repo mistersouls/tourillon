@@ -18,6 +18,7 @@ import pytest
 
 import tourillon.bootstrap.handlers.node as node_handler
 import tourillon.bootstrap.handlers.probe as probe_handler
+from tourillon.core.exceptions import DrainError, JoinError
 from tourlib.adapter import MsgPackSerializer
 from tourlib.envelope import Envelope, build_envelope
 from tourlib.models.inspect import NodeInspectRequest
@@ -29,6 +30,7 @@ class _ManagerStub:
         self.node_id = "node-local"
         self.inspect_requests: list[NodeInspectRequest] = []
         self.join_calls: list[list[str]] = []
+        self.drain_calls = 0
 
     async def inspect(
         self, request: NodeInspectRequest
@@ -38,6 +40,9 @@ class _ManagerStub:
 
     async def join(self, seeds: list[str]) -> None:
         self.join_calls.append(seeds)
+
+    async def drain(self) -> None:
+        self.drain_calls += 1
 
 
 @pytest.mark.tourillon
@@ -82,6 +87,87 @@ async def test_node_handler_join_triggers_manager_join(
     assert manager.serializer.decode(responses[0].payload)["message"].startswith(
         "Join operation"
     )
+
+
+@pytest.mark.tourillon
+@pytest.mark.asyncio
+async def test_node_handler_join_rejects_lifecycle_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class RejectingManager(_ManagerStub):
+        async def join(self, seeds: list[str]) -> None:
+            raise JoinError("Node is already ready")
+
+    manager = RejectingManager()
+    monkeypatch.setattr(node_handler, "get_manager", lambda: manager)
+    request = build_envelope(
+        kind="node.join",
+        payload=manager.serializer.encode({"seeds": ["seed-a"]}),
+        schema_id=manager.serializer.schema_id,
+    )
+
+    responses = [item async for item in node_handler.join(request)]
+
+    assert len(responses) == 1
+    assert responses[0].kind == "node.join.reject"
+    assert manager.serializer.decode(responses[0].payload)["message"] == (
+        "Node is already ready"
+    )
+
+
+@pytest.mark.tourillon
+@pytest.mark.parametrize(
+    "payload",
+    [[], {"seeds": "node-a"}, {"seeds": [1]}, {"seeds": [""]}, {"extra": 1}],
+)
+async def test_node_join_rejects_invalid_payload(
+    monkeypatch: pytest.MonkeyPatch, payload: object
+) -> None:
+    manager = _ManagerStub()
+    monkeypatch.setattr(node_handler, "get_manager", lambda: manager)
+    request = build_envelope(
+        kind="node.join",
+        payload=manager.serializer.encode(payload),
+        schema_id=manager.serializer.schema_id,
+    )
+
+    responses = [item async for item in node_handler.join(request)]
+
+    assert responses[0].kind == "node.join.reject"
+    assert responses[0].correlation_id == request.correlation_id
+    assert manager.serializer.decode(responses[0].payload)["message"]
+    assert not manager.join_calls
+
+
+@pytest.mark.tourillon
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["accept", "reject", "malformed"])
+async def test_node_handler_drain(
+    monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    class DrainManager(_ManagerStub):
+        async def drain(self) -> None:
+            if outcome == "reject":
+                raise DrainError("Cannot drain last node")
+            await super().drain()
+
+    manager = DrainManager()
+    monkeypatch.setattr(node_handler, "get_manager", lambda: manager)
+    request = build_envelope(
+        kind="node.drain",
+        payload=manager.serializer.encode(
+            {"extra": 1} if outcome == "malformed" else {}
+        ),
+        schema_id=manager.serializer.schema_id,
+    )
+
+    responses = [item async for item in node_handler.drain(request)]
+    assert len(responses) == 1
+    expected = "accept" if outcome == "accept" else "reject"
+    assert responses[0].kind == f"node.drain.{expected}"
+    assert responses[0].correlation_id == request.correlation_id
+    assert manager.drain_calls == (1 if outcome == "accept" else 0)
+    assert manager.serializer.decode(responses[0].payload)["message"]
 
 
 @pytest.mark.tourillon

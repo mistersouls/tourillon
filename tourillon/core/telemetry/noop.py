@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 
 from tourillon.core.models.config import TelemetryConfig
 from tourillon.core.ports.telemetry import (
@@ -172,6 +172,26 @@ class NoopTelemetry(Telemetry):
     def gossip_failed_announcements_total(self) -> CounterMetric:
         return _NoopCounterMetric()
 
+    @property
+    def ae_sweeps_total(self) -> CounterMetric:
+        return _NoopCounterMetric()
+
+    @property
+    def ae_sessions_total(self) -> CounterMetric:
+        return _NoopCounterMetric()
+
+    @property
+    def ae_versions_total(self) -> CounterMetric:
+        return _NoopCounterMetric()
+
+    @property
+    def ae_bytes_total(self) -> CounterMetric:
+        return _NoopCounterMetric()
+
+    @property
+    def ae_obligations_total(self) -> CounterMetric:
+        return _NoopCounterMetric()
+
     def start_span(
         self,
         name: str,
@@ -181,6 +201,12 @@ class NoopTelemetry(Telemetry):
         _ = name
         _ = attributes
         return _NoopSpanContext()
+
+    def inject_context(self) -> bytes:
+        return b""
+
+    def extract_context(self, data: bytes) -> AbstractContextManager[None]:
+        return nullcontext()
 
     async def close(self) -> None:
         return None

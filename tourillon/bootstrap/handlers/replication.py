@@ -17,7 +17,12 @@ from typing import Any
 
 from tourillon.bootstrap.deps import get_manager, peer_dispatcher
 from tourillon.core.exceptions import StoreOperationError
-from tourillon.core.models.storageschema import Key, PartitionAddress, Record
+from tourillon.core.models.replication import (
+    HintRequest,
+    LookupRequest,
+    ReadRequest,
+    WriteRequest,
+)
 from tourlib.envelope import Envelope, replay_envelope
 
 dispatcher = peer_dispatcher()
@@ -29,13 +34,11 @@ async def read(request: Envelope) -> AsyncIterator[Envelope]:
     serializer = manager.serializer
     try:
         data: dict[str, Any] = serializer.decode(request.payload)
-        address = PartitionAddress.from_dict(data["addr"])
-        record = await manager.store.read(address)
-        payload = None if record is None else record.to_dict()
+        result = await manager.store.read(ReadRequest.from_dict(data))
         yield replay_envelope(
             kind="replication.read.accept",
             request=request,
-            payload=serializer.encode(payload),
+            payload=serializer.encode(result.to_dict()),
         )
     except StoreOperationError as exc:
         yield replay_envelope(
@@ -52,13 +55,11 @@ async def lookup(request: Envelope) -> AsyncIterator[Envelope]:
     serializer = manager.serializer
     try:
         data: dict[str, Any] = serializer.decode(request.payload)
-        key = Key.from_dict(data["key"])
-        record = await manager.store.read_at(key)
-        payload = None if record is None else record.to_dict()
+        result = await manager.store.lookup(LookupRequest.from_dict(data))
         yield replay_envelope(
             kind="replication.lookup.accept",
             request=request,
-            payload=serializer.encode(payload),
+            payload=serializer.encode(result.to_dict()),
         )
     except StoreOperationError as exc:
         yield replay_envelope(
@@ -74,12 +75,31 @@ async def write(request: Envelope) -> AsyncIterator[Envelope]:
     serializer = manager.serializer
     try:
         data: dict[str, Any] = serializer.decode(request.payload)
-        record = Record.from_dict(data["record"])
-        accepted = await manager.store.write(record)
+        accepted = await manager.store.write(WriteRequest.from_dict(data))
         yield replay_envelope(
             kind="replication.write.accept",
             request=request,
             payload=serializer.encode(accepted.to_dict()),
+        )
+    except StoreOperationError as exc:
+        yield replay_envelope(
+            kind=f"{request.kind}.reject",
+            request=request,
+            payload=serializer.encode(exc.to_dict()),
+        )
+
+
+@dispatcher.on("replication.hint")
+async def hint(request: Envelope) -> AsyncIterator[Envelope]:
+    manager = get_manager()
+    serializer = manager.serializer
+    try:
+        data: dict[str, Any] = serializer.decode(request.payload)
+        result = await manager.store.hint(HintRequest.from_dict(data))
+        yield replay_envelope(
+            kind="replication.hint.accept",
+            request=request,
+            payload=serializer.encode(result.to_dict()),
         )
     except StoreOperationError as exc:
         yield replay_envelope(

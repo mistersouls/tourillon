@@ -20,7 +20,13 @@ from typing import NoReturn
 from tourclient import InspectService, client
 from tourclient.exception import UnknownServiceError
 from tourctl.core.error import INSPECT_ERROR_PROFILE, handle_error
-from tourlib.models.inspect import MemberInspect, NodeInfo, NodeInspectRequest
+from tourlib.exceptions import ValidationError
+from tourlib.models.inspect import (
+    DEFAULT_INSPECT_LIMIT,
+    MemberInspect,
+    NodeInfo,
+    NodeInspectRequest,
+)
 
 
 def _raise_user_error(message: str) -> NoReturn:
@@ -60,20 +66,24 @@ async def inspect_node(
     probe_statuses: tuple[str, ...] = (),
     node_id_prefix: str | None = None,
     only_anomalies: bool = False,
-    limit: int = 500,
+    limit: int = DEFAULT_INSPECT_LIMIT,
     cursor: str | None = None,
     tourconf: str | Path | None = None,
     context_name: str | None = None,
 ) -> str:
     """Run node.inspect through tourclient and render either JSON or human-readable text."""
-    request = NodeInspectRequest(
-        phases=phases,
-        probe_statuses=probe_statuses,
-        node_id_prefix=node_id_prefix,
-        only_anomalies=only_anomalies,
-        limit=limit,
-        cursor=cursor,
-    )
+    try:
+        request = NodeInspectRequest(
+            phases=phases,
+            probe_statuses=probe_statuses,
+            node_id_prefix=node_id_prefix,
+            only_anomalies=only_anomalies,
+            limit=limit,
+            cursor=cursor,
+        )
+    except ValidationError as exc:
+        _raise_user_error(f"Invalid node inspect request: {exc}")
+
     try:
         chunks = await _run_node_inspect(
             address=address,
@@ -157,7 +167,7 @@ def _render_text(address: str, chunks: list[NodeInfo]) -> str:
             f"    AE diverged:        {_display(gossip.get('ae_diverged'))}",
             f"    Last AE peer:       {_display(gossip.get('last_ae_peer'))}",
             f"    Last AE at:         {_display(gossip.get('last_ae_at'))}",
-            f"    Bootstrap:          ok={_display(gossip.get('bootstrap_ok'))} err={_display(gossip.get('bootstrap_err'))}",
+            f"    Bootstrap:          ok={_display(gossip.get('bootstrap_ok_total'))} err={_display(gossip.get('bootstrap_err_total'))}",
             f"    Last hot failure:   {_display(gossip.get('last_hot_failure'))}",
             f"    Last ae failure:    {_display(gossip.get('last_ae_failure'))}",
             f"    Last stop failure:  {_display(gossip.get('last_stop_failure'))}",

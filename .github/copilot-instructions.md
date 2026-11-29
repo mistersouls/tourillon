@@ -7,7 +7,11 @@ Path-scoped rules live in [`.github/instructions/`](instructions/). Reusable tas
 
 ## Project in one paragraph
 
-Tourillon is a leaderless, peer-to-peer distributed key-value database in Python 3.14+. Nodes are identical peers arranged on a consistent-hash ring of virtual nodes; keys map to partitions, partitions to preference lists, and requests are coordinated by whichever node receives them. Replication uses per-request quorums, hybrid logical clocks for conflict resolution, hinted handoff for unavailable replicas, gossip for membership, and streaming transfers for rebalancing. Every socket is mTLS-authenticated.
+Tourillon is a leaderless, peer-to-peer distributed key-value database in Python 3.14+.
+Nodes use a consistent-hash ring and virtual nodes; keys map to partitions and preference lists,
+while any receiving node may coordinate a request. Replication uses per-request quorums,
+hybrid logical clocks and gossip membership. Replica anti-entropy is the convergence point for read repair,
+hinted handoff, join, drain and periodic reconciliation. Every socket is mTLS-authenticated.
 
 ## Hard rules
 
@@ -18,6 +22,7 @@ Tourillon is a leaderless, peer-to-peer distributed key-value database in Python
 - Keep every function at cyclomatic complexity `<= 8`.
 - E2E tests (`tests/e2e/`) must drive the real executables — never monkeypatch, stub or fake the app under test.
 - Never commit secrets or certificate material; never hand-edit `uv.lock`.
+- No public release yet (`0.1.0.devN`): do not add backward-compatibility shims, lenient decoding of missing fields, or migrations for older nodes or data.
 
 ## Commands
 

@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -68,7 +70,7 @@ class CertIssuer:
         )
 
         certificate_path.write_bytes(certificate_pem)
-        private_key_path.write_bytes(private_key_pem)
+        self._write_private_key(private_key_path, private_key_pem, overwrite)
 
         return GenerateCertificateAuthorityResult(
             certificate_path=certificate_path,
@@ -79,3 +81,19 @@ class CertIssuer:
     def _assert_absent(path: Path) -> None:
         if path.exists():
             raise FileExistsError(f"refusing to overwrite existing file: {path}")
+
+    @staticmethod
+    def _write_private_key(path: Path, data: bytes, overwrite: bool) -> None:
+        if not overwrite:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            return
+
+        fd, name = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            os.replace(name, path)
+        finally:
+            Path(name).unlink(missing_ok=True)

@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Any
+
 import pytest
 
 from tourlib.exceptions import ValidationError
-from tourlib.models.inspect import NodeInspectRequest
+from tourlib.models.inspect import DEFAULT_INSPECT_LIMIT, NodeInspectRequest
 
 
 @pytest.mark.tourlib
@@ -43,6 +45,19 @@ def test_node_inspect_request_from_document_parses_nominal() -> None:
 def test_node_inspect_request_from_document_rejects_invalid_limit() -> None:
     with pytest.raises(ValidationError, match="limit must be > 0"):
         NodeInspectRequest.from_document({"limit": 0})
+
+
+@pytest.mark.tourlib
+def test_node_inspect_default_limit_matches_wire_default() -> None:
+    assert NodeInspectRequest().limit == DEFAULT_INSPECT_LIMIT
+    assert NodeInspectRequest.from_document({}).limit == DEFAULT_INSPECT_LIMIT
+
+
+@pytest.mark.tourlib
+@pytest.mark.parametrize("limit", [0, -1, True, 1.5])
+def test_node_inspect_rejects_invalid_direct_limit(limit: Any) -> None:
+    with pytest.raises(ValidationError, match="limit must"):
+        NodeInspectRequest(limit=limit)
 
 
 @pytest.mark.tourlib

@@ -44,6 +44,8 @@ def make_release_repo(tmp_path):
     git(repo, "init", "--initial-branch=main")
     git(repo, "config", "user.name", "Release Test")
     git(repo, "config", "user.email", "release@example.invalid")
+    git(repo, "config", "commit.gpgsign", "false")
+    git(repo, "config", "tag.gpgsign", "false")
     (repo / "sentinel.txt").write_text("release commit\n", encoding="utf-8")
     git(repo, "add", "sentinel.txt")
     git(repo, "commit", "-m", "release commit")

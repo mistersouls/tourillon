@@ -12,8 +12,8 @@ dependencies, including Cyclopts, are declared once in
 `tourlib/pyproject.toml` and inherited by both products. The root project is
 non-installable and includes both products in its workspace dependency group.
 One `uv sync --extra dev` installs the development tools and both product
-packages in the same environment. `tourclient` remains source-only and is
-included in the Tourctl distribution without a separate project manifest.
+packages in the same environment. `tourclient` has its own workspace manifest
+and is a dependency of `tourctl`.
 
 Each product has its own native bundle and release lifecycle. `tourillon`
 ships `tourillon` and `tourlib`; `tourctl` ships `tourctl`, `tourclient`, and
@@ -42,8 +42,8 @@ versions; `tourlib` and the root development project use workspace metadata
 versions only. The bundle builder does not use these metadata versions for
 releases.
 
-Development release tags such as `tourillon-v0.0.1.dev0` and
-`tourctl-v0.1.0.dev1` are also supported by the builder and both installers.
+The examples `tourillon-v0.0.1.dev0` and `tourctl-v0.1.0.dev1` show supported
+development tag formats; use the actual release tags produced for the build.
 
 The output is separate by product and native platform:
 
@@ -123,7 +123,7 @@ under `~/.local/bin`. Override the location if needed:
 ```
 
 ```sh
-./install.sh \
+sh ./install.sh \
   --install-dir "$HOME/.local/share/tourctl" \
   --bin-dir "$HOME/.local/bin"
 ```

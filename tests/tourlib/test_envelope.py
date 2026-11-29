@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import asyncio
+import struct
+from dataclasses import replace
 from uuid import UUID, uuid4
 
 import pytest
@@ -34,6 +36,53 @@ def test_envelope_round_trip() -> None:
     restored = Envelope.from_bytes(envelope.to_bytes())
 
     assert restored == envelope
+
+
+@pytest.mark.parametrize("context", [b"", b"\x01" * Envelope.MAX_CONTEXT])
+def test_envelope_round_trip_preserves_context(context: bytes) -> None:
+    envelope = replace(make_envelope(kind="kv.get", payload=b"value"), context=context)
+
+    decoded = Envelope.from_bytes(envelope.to_bytes())
+
+    assert decoded == envelope
+    assert decoded.context == context
+    assert decoded.payload == b"value"
+
+
+def test_empty_context_retains_legacy_frame_layout() -> None:
+    envelope = make_envelope(kind="kv.get", payload=b"value")
+    kind = envelope.kind.encode("utf-8")
+    legacy_header = struct.pack(
+        ">B H B 16s I B 7s",
+        envelope.proto_version,
+        envelope.schema_id,
+        envelope.mode,
+        envelope.correlation_id.bytes,
+        len(envelope.payload),
+        len(kind),
+        b"\x00" * 7,
+    )
+    frame = legacy_header + kind + envelope.payload
+
+    assert envelope.to_bytes() == frame
+    assert Envelope.from_bytes(frame) == envelope
+
+
+def test_envelope_rejects_invalid_context() -> None:
+    envelope = make_envelope(kind="kv.get", payload=b"")
+    with pytest.raises(TypeError, match="context must be bytes"):
+        replace(envelope, context="not bytes")  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="context exceeds MAX_CONTEXT"):
+        replace(envelope, context=b"x" * (Envelope.MAX_CONTEXT + 1))
+
+
+def test_from_bytes_rejects_oversized_context_header() -> None:
+    frame = bytearray(make_envelope(kind="kv.get", payload=b"").to_bytes())
+    frame[25] = Envelope.MAX_CONTEXT + 1
+
+    with pytest.raises(ProtocolError, match="context exceeds MAX_CONTEXT"):
+        Envelope.from_bytes(bytes(frame))
 
 
 def test_validation_error_is_shared_tourlib_exception() -> None:
@@ -161,7 +210,7 @@ def test_from_bytes_rejects_too_large_payload_header_value() -> None:
     frame = bytearray(envelope.to_bytes())
     frame[20:24] = (Envelope.MAX_PAYLOAD + 1).to_bytes(4, byteorder="big", signed=False)
 
-    with pytest.raises(ProtocolError, match="payload exceeds MAX_PAYLOAD"):
+    with pytest.raises(ProtocolError, match="payload exceeds max_payload"):
         Envelope.from_bytes(bytes(frame))
 
 
@@ -203,7 +252,8 @@ async def test_read_envelope_rejects_invalid_kind_length_in_header() -> None:
         uuid4().bytes,
         0,
         0,
-        b"\x00" * 7,
+        0,
+        b"\x00" * 6,
     )
     reader.feed_data(header)
     reader.feed_eof()
@@ -223,7 +273,8 @@ async def test_read_envelope_rejects_payload_exceeding_max_payload_argument() ->
         uuid4().bytes,
         2,
         len(kind),
-        b"\x00" * 7,
+        0,
+        b"\x00" * 6,
     )
     reader.feed_data(header)
     reader.feed_eof()
@@ -243,9 +294,26 @@ async def test_read_envelope_rejects_truncated_body() -> None:
         uuid4().bytes,
         3,
         len(kind),
-        b"\x00" * 7,
+        0,
+        b"\x00" * 6,
     )
     reader.feed_data(header + kind)
+    reader.feed_eof()
+
+    with pytest.raises(ProtocolError, match="truncated envelope body"):
+        await read_envelope(reader)
+
+
+@pytest.mark.asyncio
+async def test_read_envelope_with_context_and_reject_truncation() -> None:
+    envelope = replace(make_envelope(kind="kv.get", payload=b"value"), context=b"trace")
+    reader = asyncio.StreamReader()
+    reader.feed_data(envelope.to_bytes())
+
+    assert await read_envelope(reader) == envelope
+
+    reader = asyncio.StreamReader()
+    reader.feed_data(envelope.to_bytes()[: Envelope.HEADER_LEN + len("kv.get") + 2])
     reader.feed_eof()
 
     with pytest.raises(ProtocolError, match="truncated envelope body"):

@@ -17,6 +17,16 @@ import pytest
 import tourillon.bootstrap.handlers.replication as replication_handler
 from tests.helpers import make_envelope
 from tourillon.core.exceptions import StoreOperationError
+from tourillon.core.models.replication import (
+    HintRequest,
+    HintResponse,
+    LookupRequest,
+    LookupResponse,
+    ReadRequest,
+    ReadResponse,
+    WriteRequest,
+    WriteResponse,
+)
 from tourillon.core.models.storageschema import (
     Key,
     PartitionAddress,
@@ -38,17 +48,23 @@ class _StoreSpy:
         self.read_error: StoreOperationError | None = None
         self.write_error: StoreOperationError | None = None
 
-    async def read(self, request: PartitionAddress) -> Record | None:
+    async def read(self, request: ReadRequest) -> ReadResponse:
         if self.read_error is not None:
             raise self.read_error
-        self.read_requests.append(request)
-        return None
+        self.read_requests.append(request.address)
+        return ReadResponse(None)
 
-    async def write(self, request: Record) -> Record:
+    async def write(self, request: WriteRequest) -> WriteResponse:
         if self.write_error is not None:
             raise self.write_error
-        self.write_requests.append(request)
-        return request
+        self.write_requests.append(request.record)
+        return WriteResponse(True)
+
+    async def hint(self, request: HintRequest) -> HintResponse:
+        if self.write_error is not None:
+            raise self.write_error
+        self.write_requests.append(request.record)
+        return HintResponse(True)
 
 
 class _ManagerStub:
@@ -89,7 +105,7 @@ async def test_replication_read_handler_decodes_and_returns_accept(
         kind="replication.read",
         payload=manager.serializer.encode(
             {
-                "addr": {
+                "address": {
                     "pid": 7,
                     "address": {"namespace": b"ns", "key": b"key"},
                 }
@@ -101,7 +117,7 @@ async def test_replication_read_handler_decodes_and_returns_accept(
 
     assert len(responses) == 1
     assert responses[0].kind == "replication.read.accept"
-    assert manager.serializer.decode(responses[0].payload) is None
+    assert manager.serializer.decode(responses[0].payload) == {"record": None}
     assert manager.store.read_requests[0].address == Address(
         namespace=b"ns", key=b"key"
     )
@@ -125,7 +141,7 @@ async def test_replication_write_handler_decodes_and_returns_version(
     payload = manager.serializer.decode(responses[0].payload)
 
     assert responses[0].kind == "replication.write.accept"
-    assert payload["value"]["data"] == b"value"
+    assert payload == {"written": True}
     assert manager.store.write_requests[0].key.address == Address(
         namespace=b"ns", key=b"key"
     )
@@ -161,7 +177,7 @@ async def test_replication_read_handler_returns_reject_for_aggregate_error(
         kind="replication.read",
         payload=manager.serializer.encode(
             {
-                "addr": {
+                "address": {
                     "pid": 7,
                     "address": {"namespace": b"ns", "key": b"key"},
                 }
@@ -200,6 +216,29 @@ async def test_replication_write_handler_returns_reject_for_aggregate_error(
     assert payload["errors"][1]["message"] == "node-c unavailable"
 
 
+@pytest.mark.tourillon
+async def test_replication_hint_handler_accepts_and_rejects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _ManagerStub()
+    monkeypatch.setattr(replication_handler, "get_manager", lambda: manager)
+    record = _record()
+    request = make_envelope(
+        kind="replication.hint",
+        payload=manager.serializer.encode(HintRequest(record, "node-b").to_dict()),
+    )
+
+    responses = [response async for response in replication_handler.hint(request)]
+    assert responses[0].kind == "replication.hint.accept"
+    assert manager.serializer.decode(responses[0].payload) == {"written": True}
+    assert manager.store.write_requests == [record]
+
+    manager.store.write_error = _replication_error("write")
+    responses = [response async for response in replication_handler.hint(request)]
+    assert responses[0].kind == "replication.hint.reject"
+    assert manager.serializer.decode(responses[0].payload)["operation"] == "write"
+
+
 class _LookupSpy(_StoreSpy):
     def __init__(self, record: Record | None) -> None:
         super().__init__()
@@ -207,11 +246,11 @@ class _LookupSpy(_StoreSpy):
         self.lookups: list[Key] = []
         self.lookup_error: StoreOperationError | None = None
 
-    async def read_at(self, key: Key) -> Record | None:
+    async def lookup(self, request: LookupRequest) -> LookupResponse:
         if self.lookup_error is not None:
             raise self.lookup_error
-        self.lookups.append(key)
-        return self.record
+        self.lookups.append(request.key)
+        return LookupResponse(self.record)
 
 
 @pytest.mark.tourillon
@@ -233,7 +272,7 @@ async def test_replication_lookup_handler_returns_the_exact_version(
     payload = manager.serializer.decode(responses[0].payload)
 
     assert responses[0].kind == "replication.lookup.accept"
-    assert Record.from_dict(payload) == record
+    assert Record.from_dict(payload["record"]) == record
     assert manager.store.lookups == [record.key]
 
 
@@ -254,7 +293,7 @@ async def test_replication_lookup_handler_answers_none_when_absent(
     responses = [response async for response in replication_handler.lookup(request)]
 
     assert responses[0].kind == "replication.lookup.accept"
-    assert manager.serializer.decode(responses[0].payload) is None
+    assert manager.serializer.decode(responses[0].payload) == {"record": None}
 
 
 @pytest.mark.tourillon

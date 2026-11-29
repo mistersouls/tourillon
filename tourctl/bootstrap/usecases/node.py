@@ -16,7 +16,9 @@ from cyclopts import App
 
 from tourctl.bootstrap.usecases.common import GlobalOptions
 from tourctl.core import inspect_node
+from tourctl.core.nodedrain import drain
 from tourctl.core.nodejoin import join
+from tourlib.models.inspect import DEFAULT_INSPECT_LIMIT
 
 node_app = App(name="node", help="Node lifecycle and inspection commands.")
 
@@ -29,7 +31,7 @@ async def node_inspect(
     probe_statuses: list[str] | None = None,
     node_id_prefix: str | None = None,
     only_anomalies: bool = False,
-    limit: int = 500,
+    limit: int = DEFAULT_INSPECT_LIMIT,
     cursor: str | None = None,
     opts: GlobalOptions | None = None,
 ) -> str:
@@ -63,3 +65,17 @@ async def node_join(
         tourconf=opts.tourconf,
         context_name=opts.context,
     )
+
+
+@node_app.command(name="drain")
+async def node_drain(
+    address: str,
+    opts: GlobalOptions | None = None,
+) -> str:
+    """Request a node drain and return before the handoff completes.
+
+    :param address: Peer address of the node to drain.
+    :param opts: Client configuration and context.
+    """
+    opts = opts or GlobalOptions()
+    return await drain(address, tourconf=opts.tourconf, context_name=opts.context)

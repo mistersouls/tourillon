@@ -19,23 +19,22 @@ tourillon/bootstrap/ composition root — the only place that picks implementati
 ## Composition
 
 `Application` holds adapters and the context; `Manager` constructs and owns the node services:
-`Partitioner` + `HashSpace`, `TopologyManager`, `PeerPool`, `SimplePlacementStrategy`, `StoreService`, `NodeLifecycle`, `NodeInspector`, `GossipService`, `TransferService`, `HLCClock`, `FailureDetectorProvider`.
+`Partitioner` + `HashSpace`, `TopologyManager`, `PeerPool`, `SimplePlacementStrategy`, `StorageService`, `NodeLifecycle`, `NodeInspector`, `GossipService`, `AeReconciler`, `HLCClock`, `FailureDetectorProvider`.
 
 Services receive their collaborators by constructor injection. Do not reach for globals or import `get_manager()` from inside `core/` — that helper exists for `bootstrap/handlers/` only.
 
 ## Storage access
 
 ```python
-provider = await storage.session_provider_for(group)
-async with provider.session(write=True) as session:
-    async with session.batch() as batch:
-        batch.put(kv)
-        batch.get(ref)
-        results = await batch.result()
+provider = await storage.transactional_for(group)
+async with provider.transaction(write=True) as txn:
+    txn.put(kv)
+    txn.get(ref)
+    results = await txn.results()
 ```
 
-- Every operation is scoped to a **partition group**. Never bypass `session_provider_for`.
-- Use `batch()` when multiple operations belong to the same logical unit; a single `await batch.result()` resolves them.
+- Every operation is scoped to a **partition group**. Never bypass `transactional_for`.
+- Schedule related operations in the same transaction; `await txn.results()` resolves them.
 - Key and value encodings come from `tourillon/core/models/storageschema.py` (`Keyspace`, `KVPair`, `KVRef`). Never invent an ad-hoc byte layout.
 - Write sessions must be short-lived; do not hold one across a network call.
 
@@ -43,29 +42,31 @@ async with provider.session(write=True) as session:
 
 - The hash space is `HashSpace(bits=128)`; the `Partitioner` splits it into `2**pshift` partitions grouped into `2**gshift` groups.
 - A key maps to a partition; the partition maps to its successor vnode on the ring; the preference list is built by walking the ring from there, skipping members that are not eligible.
-- Only `READY`, `PAUSED` and `DRAINING` members are present on the ring. `IDLE`, `JOINING` and `FAILED` members are excluded from placement.
+- `JOINING`, `READY`, `PAUSED` and `DRAINING` members are present on the topology ring. Normal placement excludes `JOINING`; AE uses joining and draining members to calculate synchronization sources and targets.
 - Ring lookups must stay O(log n); the ring is a sorted token array. Any change here needs a property-style test over random token sets to prove placement stays deterministic and wrap-around is correct.
-- Changing `pshift`, `gshift`, the hash function, the token layout or the preference-list walk is a **data-layout change**: it moves every key. Call that out explicitly and add migration/compatibility notes.
+- Changing `pshift`, `gshift`, the hash function, the token layout or the preference-list walk is a **data-layout change**: it moves every key. Call that out explicitly.
 
 ## Replication, quorums and conflicts
 
-- `StoreService` coordinates: it resolves the preference list, fans out `replication.read` / `replication.write` to peers, and applies locally.
-- Request models use non-optional integer quorums (`quorum_read`, `quorum_write`) defaulting to 1, including write repair. Explicit values remain validated; handlers treat legacy explicit `null` values as omitted. Configurable defaults tied to replication factor are deferred.
+- `StorageService` coordinates: it resolves the preference list, fans out `replication.read` / `replication.write` to peers, and applies locally.
+- Request models use non-optional integer quorums (`quorum_read`, `quorum_write`) defaulting to 1, including write repair. Configurable defaults tied to replication factor are deferred.
 - Conflict resolution is HLC-based last-writer-wins with deterministic tie-breaks. Any change to the comparison order must keep it a **total order** and be identical on every node, otherwise replicas diverge. Test with shuffled input.
 - Deletes are tombstones, not removals. Preserve tombstone visibility semantics when touching read paths.
-- Unwritable replicas get hinted writes, replayed later by the hint replayer. Keep hint payload shape and its tombstone detection in sync.
+- Unwritable replicas receive durable handoff obligations delivered by anti-entropy. Preserve tombstone semantics during delivery.
 
 ## Gossip, membership and failure detection
 
 - `GossipService`/`Gossiper` run a hot push loop plus an anti-entropy loop (`gossip.push`, `gossip.ping`/`gossip.pong`, `gossip.digest` → streamed `gossip.delta`).
-- `TopologyManager` owns the member registry and rebuilds the ring on accepted updates; it notifies waiters so join-time transfer planning can replan.
+- `TopologyManager` owns the member registry and rebuilds the ring on accepted updates; it notifies the AE view tracker so reconciliation can restart with the new topology.
 - `PhiAccrual` computes local suspicion; `PeerFailureDetector` drives probes. Failure detection is **local and advisory** — never treat it as cluster-wide truth.
 - Membership state changes must be idempotent and monotonic: re-applying an older update must not regress a member's phase.
 
-## Transfers
+## Replica synchronization
 
-`TransferService` is the peer-facing coordinator: `init` (open/resume a session, return staged resume keys), `claim` (stream a pull window), `chunk` (stage pushed data), `commit` (activate staged data).
-Transfers must be **resumable and idempotent** — a retried chunk must not duplicate or lose data, and staged data must never be readable before commit.
+Join, drain and periodic reconciliation use anti-entropy. Preserve idempotent record application and the retry of durable obligations.
+AE is the sole convergence point: read repair and handoff publish durable obligations, while periodic sweeps find and repair cold divergence.
+
+Every AE `Scope` carries `retention_versions`; build it from `LocalStore.retention_versions`, never hard-code it. `LocalStore.apply()`, `put()` and `hint()` keep only the newest `retention_versions` versions per address and prune older ones in the same transaction with `Session.delete_record_many`, which also withdraws their digest contribution. A pushed record ignored by retention still counts as delivered (`PushResponse.delivery_count()`).
 
 ## Concurrency
 

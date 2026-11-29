@@ -49,11 +49,18 @@ class PreferenceList:
 
 
 class PlacementStrategy(Protocol):
+    @property
+    def replication_factor(self) -> int:
+        """Maximum number of owners in a preference list."""
+
     async def placement_for(self, addr: Address) -> PartitionPlacement:
         """Return the placement for a given token."""
 
     async def preference_list(self, addr: Address) -> PreferenceList:
         """Return the preference list for a given token, including handoff candidates."""
+
+    def pid_of(self, addr: Address) -> int:
+        """Return the partition id for a given address."""
 
 
 class SimplePlacementStrategy:
@@ -68,6 +75,10 @@ class SimplePlacementStrategy:
         self._topologymgr = topologymgr
         self._partitioner = partitioner
         self._peer_pool = peer_pool
+
+    @property
+    def replication_factor(self) -> int:
+        return self._rf
 
     async def placement_for(self, addr: Address) -> PartitionPlacement:
         topology = await self._topologymgr.snapshot()
@@ -121,6 +132,11 @@ class SimplePlacementStrategy:
 
         return PreferenceList(placement=placement, preferences=tuple(preferences))
 
+    def pid_of(self, addr: Address) -> int:
+        token = self._partitioner.space.hash(addr.to_bytes())
+        pid = self._partitioner.pid_for_hash(token)
+        return pid
+
     async def _handoff_candidates(
         self,
         start: VNode,
@@ -152,8 +168,7 @@ class SimplePlacementStrategy:
         return True if fd is None else fd.is_alive()
 
     def _placement_addr(self, addr: Address, ring: Ring) -> PartitionPlacement:
-        token = self._partitioner.space.hash(addr.to_bytes())
-        pid = self._partitioner.pid_for_hash(token)
+        pid = self.pid_of(addr)
         group = self._partitioner.group_for(pid)
         partition = self._partitioner.partition_for(pid)
         vnode = ring.successor(partition.end)

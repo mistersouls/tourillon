@@ -2,7 +2,7 @@
 
 Deep reference for contributors and AI agents. Complements [`AGENTS.md`](../AGENTS.md), which holds the working rules.
 
-> Tourillon draws on general distributed-systems literature. It is not a reimplementation of any specific product, and no such product is named anywhere in this repository. Mechanisms are described here in neutral terms: ring, partition, group, preference list, quorum, handoff, anti-entropy, transfer.
+> Tourillon draws on general distributed-systems literature. It is not a reimplementation of any specific product, and no such product is named anywhere in this repository. Mechanisms are described here in neutral terms: ring, partition, group, preference list, quorum, handoff, anti-entropy.
 
 ---
 
@@ -48,13 +48,13 @@ infra/       LMDB storage, OpenTelemetry telemetry
 4. `Manager` builds the node services (section 3).
 5. `Manager.serve_forever()` installs `SIGINT`/`SIGTERM` handlers, starts the node, and waits.
 
-Shutdown is ordered: `NodeLifecycle.stop()` (client server → hint replayer → join task → gossip → peer server), then peer pool, storage, telemetry. A failing step is logged and the remaining steps still run.
+Shutdown is ordered: `NodeLifecycle.stop()` (client server → join and drain tasks → gossip → peer server → AE), then peer pool, storage, telemetry. A failing manager shutdown step is logged and the remaining steps still run.
 
 ### Two servers, two dispatchers
 
 | Server | Bind | Dispatcher | Traffic |
 | --- | --- | --- | --- |
-| Peer | `servers.peer.bind` | `peer_dispatcher()` | `gossip.*`, `replication.*`, `transfer.*`, `node.*`, `probe.*`, `inspect` |
+| Peer | `servers.peer.bind` | `peer_dispatcher()` | `gossip.*`, `replication.*`, `ae.*`, `node.*`, `probe.*`, `inspect` |
 | Client | `servers.client.bind` | `client_dispatcher()` | `kv.*`, `probe.*` |
 
 The peer server starts first; the client server only opens once the node has joined and reached `READY`, so clients are never routed to a node that cannot serve them.
@@ -73,10 +73,10 @@ The peer server starts first; the client server only opens once the node has joi
 | `TopologyManager` | Member registry + the ring, rebuilt on accepted updates |
 | `PeerPool` | Pooled mTLS `EnvelopeClient` connections to peers |
 | `SimplePlacementStrategy` | Preference lists honouring the replication factor |
-| `StoreService` | KV coordination: placement, replication, quorum, conflicts |
-| `NodeLifecycle` | Startup, join, transfers, servers, shutdown |
+| `StorageService` | KV coordination: placement, replication, quorum, conflicts |
+| `NodeLifecycle` | Startup, join, drain, anti-entropy, servers, shutdown |
 | `GossipService` / `Gossiper` | Membership dissemination and anti-entropy |
-| `TransferService` | Peer-facing partition transfer endpoint |
+| `AeReconciler` / `AeService` | Replica convergence and peer-facing anti-entropy operations |
 | `NodeInspector` | Paginated introspection for `node.inspect` |
 | `HLCClock` | Hybrid logical clock, restored from storage at boot |
 | `FailureDetectorProvider` | Per-peer phi-accrual detectors |
@@ -88,7 +88,7 @@ The peer server starts first; the client server only opens once the node has joi
 - The hash space is 128-bit.
 - The partitioner derives, from a key hash: a **partition id**, the **partition range**, and the **group** that owns it on disk.
 - `pshift` controls the number of partitions (`2**pshift`), `gshift` the number of storage groups (`2**gshift`). The running defaults are `pshift=17`, `gshift=2`.
-- Partitions are the unit of **placement and transfer**; groups are the unit of **storage isolation** (one LMDB environment and one session provider per group).
+- Partitions are the unit of **placement and anti-entropy synchronization**; groups are the unit of **storage isolation** (one LMDB environment and one session provider per group).
 
 A node contributes **vnodes** (tokens) to the ring according to its size class:
 
@@ -96,7 +96,7 @@ A node contributes **vnodes** (tokens) to the ring according to its size class:
 | --- | --- | --- | --- | --- | --- | --- |
 | Tokens | 1 | 2 | 4 | 8 | 16 | 32 |
 
-> Changing `pshift`, `gshift`, the hash function or the token derivation relocates every key. Treat it as a data-layout migration, never a routine tweak.
+> Changing `pshift`, `gshift`, the hash function or the token derivation relocates every key. Treat it as a data-layout change, never a routine tweak.
 
 ---
 
@@ -109,7 +109,7 @@ A node contributes **vnodes** (tokens) to the ring according to its size class:
 
 Eligibility and roles:
 
-- Only members in `READY`, `PAUSED` or `DRAINING` are on the ring. `IDLE`, `JOINING` and `FAILED` members are skipped.
+- The topology ring includes `JOINING`, `READY`, `PAUSED` and `DRAINING` members. Normal placement excludes `JOINING`, while AE tracks joining and draining members to determine sources and targets.
 - Each preference entry is annotated as readable, writable, or needing **handoff**, based on the member phase plus the local failure detector.
 - Failure detection is **local and advisory**. Two nodes may legitimately disagree about a peer's liveness; the protocol must tolerate it.
 
@@ -123,8 +123,16 @@ Eligibility and roles:
 2. A `Version` record is stamped with an HLC timestamp from the local `HLCClock`.
 3. The preference list is resolved for the key.
 4. `replication.write` is fanned out to the targets in parallel; the local replica is applied directly.
-5. Targets that are not writable receive a **hinted** record, tagged with the intended owner.
+5. Targets that are not writable receive a durable handoff obligation on the
+   selected handoff node, with the intended owner as its target.
 6. The coordinator verifies `quorum_write` acknowledgements before accepting; request models default omitted values to 1, including deletes and write repair.
+
+The write quorum counts acknowledgements from handoff nodes as well as owners.
+Consequently it is not a count of copies on the preference-list owners.
+Quorums above the configured replication factor are rejected before any
+replica is contacted or a version is created. A temporarily smaller
+preference list does not invalidate a quorum within that limit: an attempted
+write may still be partial and return a repair handle.
 
 Deletes are **tombstones**, never physical removals, so a delete can win over a concurrent write by timestamp.
 
@@ -132,12 +140,31 @@ Deletes are **tombstones**, never physical removals, so a delete can win over a 
 
 1. The preference list is resolved and `replication.read` is collected from the readable targets plus the local replica.
 2. Visible versions are filtered (tombstones and hints have special handling).
-3. A winner is selected by a **total order**: replica count, then HLC timestamp, then namespace, key, data, and quorum marker as deterministic tie-breaks.
+3. Among owned records, the winner is selected by HLC timestamp, then by the
+   serialized `TAGS` key (`partition id | timestamp | address`) as a tie-break.
+   HLC timestamps compare by their encoded fields: wall time, counter, UTF-8
+   node ID byte length, then node ID bytes. This is also the storage key order.
+   Replica count and record contents do not enter this ordering.
 4. The `quorum_read` response count is verified; request models default omitted values to 1. An empty replica response counts toward this quorum.
 5. A tombstone winner is returned to the caller as "absent".
-6. Replicas that answered with a missing or older version are healed in the background (**read repair**), bounded by a semaphore and deduplicated per address and node. Repair never blocks the answer.
+6. After a successful quorum, read repair retains the selected record
+   on the coordinator and persists obligations for responding stale remote
+   owners in one background transaction. Once committed, they are submitted
+   to AE for delivery. The coordinator is updated locally without an
+   obligation to itself. Repair never blocks the answer.
 
-> The ordering function must be a total order and identical on every node. If two nodes order the same candidate set differently, replicas diverge permanently.
+When a preference has a handoff, reads target the handoff instead of the owner,
+even if the owner is draining and readable. An empty handoff response counts
+toward the read quorum, while a hint is not selected as an owned record.
+These quorum counts therefore do not imply that a read intersects an owner
+write quorum.
+
+The `placement.read_repair` configuration has no effect on read repair.
+
+For a given address, records with the same HLC timestamp share the same
+storage key. The store keeps the first successful insertion rather than
+comparing different contents under that key; this assumes that a key
+identifies one record consistently across replicas.
 
 ### Resuming an under-replicated write (`kv.repair`)
 
@@ -146,13 +173,23 @@ A write that misses its requested `quorum_write` is **not rolled back**: the ver
 1. The client hands the handle back through `kv.repair`.
 2. The receiving node decodes it, recomputes the partition id from the address and refuses a mismatch or an implausibly distant timestamp — all local, before any RPC.
 3. `replication.lookup` asks each replica whether it holds that exact version; a copy surviving only as a hint can serve as the source but never counts as its owner's durability.
-4. Missing owners receive the version, and the requested quorum is verified again — so a repair may itself report a quorum failure, with the same handle, and be retried.
+4. Missing owners receive the version; an unavailable owner's handoff receives
+   an obligation instead. Owners are looked up again before counting durability,
+   because an acknowledged write may have been discarded by retention. Handoff
+   copies never count toward this owner quorum. A repair may therefore report a
+   quorum failure with the same handle and be retried.
 
 The handle makes a partial write resumable instead of pushing the operator towards a second write under a new timestamp.
 
-### Hinted handoff replay
+`StorageService` in `tourillon/core/services/storage.py` looks up a version
+on the selected handoff node and uses the final owner as the obligation target.
 
-A background replayer scans hint keyspaces per group and delivers stored hints to their intended owner once it is reachable again, then clears them. Replay must be idempotent: redelivering a hint may not resurrect a deleted key or lose a newer write.
+### Hinted handoff delivery
+
+Writes first create a durable obligation when an intended replica is not
+writable. The obligation is then an AE delivery unit: it carries the target
+owner and is retried until the owner acknowledges the record or the
+obligation is obsolete.
 
 ---
 
@@ -166,9 +203,18 @@ Gossip kinds:
 | `gossip.ping` → `gossip.pong` | Liveness and round-trip sampling |
 | `gossip.digest` → streamed `gossip.delta` | Anti-entropy reconciliation of divergent views |
 
-`Gossiper` runs two loops: a **hot loop** for recent changes and an **anti-entropy loop** for convergence. `TopologyManager` applies accepted updates to the registry, rebuilds the ring, and signals waiters so join-time transfer planning can replan on topology change.
+`Gossiper` runs two loops: a **hot loop** for recent changes and an **anti-entropy loop** for membership convergence. `TopologyManager` applies accepted updates to the registry, rebuilds the ring, and notifies the replica-view tracker when topology changes.
+Accepted hot-path updates are relayed through the configured bounded fan-out
+while their hop budget remains; stale updates are not forwarded.
 
 `PhiAccrual` turns inter-arrival times of successful probes into a suspicion value; `PeerFailureDetector` drives probes per peer and exposes a status consumed by placement.
+
+The peer pool reserves capacity before connecting a new peer, so an initial
+connection attempt does not hold the pool-wide lock. Concurrent acquisitions
+of that peer share the resulting connection; shutdown waits for in-flight
+connections. Address refresh also connects outside the lock and keeps the
+previous client alive until its leases end. Some connection cleanup paths still
+perform I/O under the pool-wide lock.
 
 Invariants:
 
@@ -178,22 +224,76 @@ Invariants:
 
 ---
 
-## 8. Partition transfers
+## 8. Replica convergence
 
-When the ring changes, data must move. `TransferService` exposes the peer-facing endpoint:
+Replica anti-entropy is the background convergence point:
 
-| Operation | Meaning |
+- read repair creates obligations for stale replicas;
+- unwritable write targets create hinted-handoff obligations;
+- periodic sweeps reconcile divergence that has no explicit write or read
+  trigger;
+- join synchronization fills joining replicas and drain synchronization hands
+  owned ranges off to the surviving placement.
+
+`AeReconciler` tracks replica views and runs bounded sessions and periodic
+sweeps. It compares partition roots and buckets, then exchanges divergent
+records through `ae.roots`, `ae.buckets`, `ae.range`, `ae.keys`, `ae.fetch`
+and `ae.push`. View changes interrupt stale work. Join waits for `sync_in`
+before becoming `READY`; drain waits for `sync_out` before publishing `IDLE`.
+Push rejects an entire batch if a record is not an owned version or its
+address hashes outside the scoped partition. Pull likewise refuses foreign
+records rather than applying them.
+`tourctl node drain <peer-address>` requests an asynchronous drain over the
+peer endpoint. Acceptance confirms only that the operation was started; use
+`node inspect` to observe the eventual `IDLE` phase. A node rejects a drain
+unless it is `READY`, no join or drain is in progress, and another node is on
+the ring. Failed handoff leaves the node `DRAINING`.
+
+The reconciler reloads and delivers persisted obligations through a bounded
+`ObligationQueue`. Read repair and new handoff writes submit obligations after
+the source version and obligations are committed in one transaction.
+Queue overflow does not discard durable work: backlog obligations remain in
+storage and are reloaded for later delivery. Read repair is best-effort until
+its background transaction commits.
+
+### Version retention
+
+Each AE request `Scope` carries `pids`, the replica-view hash and the sender's
+`retention_versions`. `AeService` rejects a scope whose retention differs from
+its own with `INVALID`, so two replicas never reconcile under different
+policies.
+
+Every local write applies retention, not only AE: `LocalStore.apply()` (AE),
+`LocalStore.put()` (coordinator and `replication.write`) and `LocalStore.hint()`
+keep at most `retention_versions` versions per address (default
+`RETENTION_VERSIONS = 2` in `tourillon/core/storage/local.py`). For every
+address in a batch it ranks the stored and incoming versions by HLC timestamp
+and keeps the newest ones:
+
+| Disposition | Meaning |
 | --- | --- |
-| `transfer.init` | Open or resume a session; returns staged resume keys |
-| `transfer.claim` | Stream a bounded window of records to the puller |
-| `transfer.chunk` | Stage a pushed chunk |
-| `transfer.commit` | Atomically activate staged data |
+| `applied` | Incoming version inserted. |
+| `already_present` | Same version already stored. |
+| `ignored_retention` | Incoming version older than the retained set; not written. |
 
-The `core/transfer/` package splits this into a planner (what must move), a runner (drive sessions to completion), a streamer/receiver (move bytes), and an applicator (write into storage).
+Stored versions falling outside the retained set are deleted in the same
+transaction through `Session.delete_record_many`, which also removes their
+contribution to the partition and bucket digests. `ae.push` answers with the
+three counters; `PushResponse.delivery_count()` counts ignored versions as
+delivered so obligations and sync sessions do not retry them.
 
-Required properties: **resumable** (a serial/window protocol lets an interrupted transfer continue), **idempotent** (a retried chunk neither duplicates nor drops records), and **isolated** (staged data is invisible to reads until commit).
+`put` returns `True` only for `applied`. `hint` writes its delivery obligations
+even when the record is ignored; delivery resolves an obligation to the newest
+local version whose timestamp covers it. Pruning runs in the same write
+transaction, so it adds no commit.
 
-During join, `NodeLifecycle` watches for ring changes and replans transfers until the topology settles, then promotes the node to `READY` and opens the client server.
+For batch application, stored-version scans are submitted in groups of at most
+128 addresses per transaction round trip. Histories that exceed a scan page
+are paginated before ranking; insertion, pruning and digest updates still share
+the same group write transaction. Batching reduces scheduling overhead but does
+not bound the total duration of a large write transaction.
+
+Nodes synchronize replicas through AE.
 
 ---
 
@@ -207,10 +307,13 @@ mode     := 0 RPC | 1 fire-and-forget
 ```
 
 - `kind` is lowercase `domain.action`, regex-validated; responses are `<kind>.accept` / `<kind>.reject`; transport-level problems use `transport.error`.
-- Payloads are serialized by the injected `Serializer`; MsgPack is the default and declares its own `schema_id`.
+- Payloads are serialized by the injected `Serializer`; MsgPack is the default and declares its own `schema_id`. Extension and timestamp values are rejected during decoding, including when nested.
 - `replay_envelope()` builds a response that preserves `proto_version`, `schema_id`, `mode` and `correlation_id`.
 - `EnvelopeClient` multiplexes concurrent requests over one connection, routing replies by `correlation_id` to pending futures (RPC) or queues (streams).
 - Limits come from `tourlib/constant.py`: 16 MiB user payload, 18 MiB envelope ceiling, 30 s response timeout, 5 s connection timeout, 255-byte kind, 63-byte node id and namespace, 128-byte key.
+- RPC response deadlines include the send and response wait; stream sends and
+  fire-and-forget sends are bounded as well. A timed-out write may still have
+  reached the peer, so callers must not assume it was rolled back.
 
 Handlers are async generators registered once per kind on the peer or client dispatcher; registering a duplicate kind raises.
 
@@ -227,24 +330,38 @@ Handlers are async generators registered once per kind on the peer or client dis
 | `node` | peer | `node.join` |
 | `inspect` | peer | `node.inspect` → paginated `node.info` |
 
-`gossip.*`, `replication.*` and `transfer.*` are internal to the cluster and deliberately have no client service.
+`gossip.*`, `replication.*` and `ae.*` are internal to the cluster and deliberately have no client service.
 
-`tourctl` builds on those services with cyclopts commands (`probe ping`, `node inspect`, `node join`, `put`, `get`, `delete`, `repair`). Commands stay thin; rendering and error mapping live in `tourctl/core/`, which translates configuration, TLS/connectivity and protocol failures into actionable `SystemExit` messages instead of tracebacks.
+`tourctl` builds on those services with cyclopts commands (`probe ping`, `node inspect`, `node join`, `node drain`, `put`, `get`, `delete`, `repair`). Commands stay thin; rendering and error mapping live in `tourctl/core/`, which translates configuration, TLS/connectivity and protocol failures into actionable `SystemExit` messages instead of tracebacks.
+With automatic type inference, `1` and `0` are integers, `true` and `false`
+are booleans, and `yes` and `on` remain strings. Explicit boolean type accepts
+the additional boolean aliases; use explicit string type when an address
+component must remain a string.
 
 `tourillon config ca | client | node` generates the mTLS material and the TOML configuration files that both sides consume.
+The generated client defaults to `127.0.0.1:7000` for the client endpoint and
+`127.0.0.1:7001` for the peer endpoint, matching the generated node defaults.
+On POSIX systems the generated CA private key is created owner-only, including
+when overwriting an existing key. On Windows, filesystem ACLs are inherited
+from the destination directory; operators must restrict that directory to
+trusted accounts.
 
 ---
 
 ## 11. Storage model
 
-```
-Storage ──session_provider_for(group)──▶ SessionProvider ──session(write=)──▶ Session ──batch()──▶ Batch
-```
+The transactional `Storage` supplies one transaction provider per group.
+`LocalStore` wraps those transactions to persist owned versions and their AE
+digests; `LocalStore.timestamp()` restores the hybrid logical clock at boot.
+Each version is stored under the same key in the `LOGS` (value) and `TAGS`
+(tag) keyspaces. `Session.delete_record_many` deletes both halves; an
+incomplete record (one half missing) is logged, its remaining half is deleted
+and its digest is left unchanged. Version retention is described in
+section 8.
+Keyspaces and record layouts live in `tourillon/core/models/storageschema.py`.
 
-- One session provider per **group**; sessions are short-lived and scoped to read or write.
-- `Session` offers `get`, `put`, `delete`, `last` and `iter`; `Batch` offers the same scheduling API resolved by one `await batch.result()`.
-- Keyspaces and record layout live in `tourillon/core/models/storageschema.py`. Keys are length-prefixed byte compositions — never ad-hoc strings.
-- `Storage.latest_hlc(total_groups)` is read at boot to restore the hybrid logical clock so timestamps never move backwards across restarts.
+Each storage group has its own directory named by group ID directly under
+the configured `storage.data_dir`.
 
 Configuration and node state are persisted through the `Persistence` port, TOML by default, with per-path locking and atomic replace.
 
@@ -252,7 +369,7 @@ Configuration and node state are persisted through the `Persistence` port, TOML 
 
 ## 12. Observability
 
-Telemetry goes through the `Telemetry` / `TelemetryProvider` ports, implemented by the OpenTelemetry adapter in `tourillon/infra/adapter/telemetry/`. The peer pool, transport and gossip paths are instrumented. Logging uses `tourillon.core.log.logger` with lazy `%s` formatting and node/correlation context on request paths.
+Telemetry goes through the `Telemetry` / `TelemetryProvider` ports, implemented by the OpenTelemetry adapter in `tourillon/infra/adapter/telemetry/`. The port exposes `inject_context()` and `extract_context()`; the OpenTelemetry adapter encodes a sampled span as 26 bytes: version `0x01`, 16-byte trace ID, 8-byte parent span ID, and one byte of trace flags, in network byte order. It returns empty bytes if tracing is disabled or the span is invalid or unsampled. `extract_context()` scopes the remote parent and restores the previous context on exit; missing or invalid context starts a new trace when tracing is enabled. The encoding does not include `tracestate`. The peer pool, transport and gossip paths are instrumented. Logging uses `tourillon.core.log.logger` with lazy `%s` formatting and node/correlation context on request paths.
 
 ---
 
@@ -262,6 +379,6 @@ The following are design decisions that have **not** been settled yet; see [`bac
 
 - Namespaces exist on the wire and in addressing but have no registry, quota, or access-control semantics.
 - Consistency is expressed as raw per-request quorum integers; there is no named consistency-level API.
-- There is no anti-entropy between replicas outside the read path: divergence is healed opportunistically by read repair, or on demand through `kv.repair`, and never proactively.
+- Integrating other external triggers with AE remains open.
 - Placement has no failure-domain (anti-affinity) awareness.
-- Graceful leave and steady-state rebalancing are not implemented; transfers are currently join-driven.
+- Drain and periodic reconciliation depend on reachable peers and settled replica views; their operational guarantees still need further validation.

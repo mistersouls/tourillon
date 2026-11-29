@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import base64
 import hashlib
 import re
@@ -25,6 +26,12 @@ from pytest_bdd import given, scenarios, then, when
 
 from tests.e2e.journey import COMMAND_TIMEOUT, Journey, wait_for
 from tests.e2e.reporting import export_journey
+from tourillon.core.config import StorageConfig
+from tourillon.core.partition.partitioner import Partitioner
+from tourillon.core.spaces.hashspace import HashSpace
+from tourillon.core.storage.local import LocalStore
+from tourillon.core.telemetry import build_noop_telemetry
+from tourillon.infra.storage.lmdb_storage import LmdbStorageProvider
 from tourlib.adapter import MsgPackSerializer
 from tourlib.models.version import Address
 
@@ -215,6 +222,60 @@ def surviving(journey: Journey) -> None:
             journey.check(node, key, value)
 
 
+@when("I overwrite the same key five times alternating between A and B")
+def overwrite(journey: Journey) -> None:
+    a, b = journey.nodes["A"], journey.nodes["B"]
+    written = []
+    for index in range(5):
+        node = a if index % 2 == 0 else b
+        version = journey.put(node, "overwritten", f"revision-{index}")
+        ts = version["meta"]["ts"]
+        written.append((ts["wall_ms"], ts["counter"], ts["node_id"]))
+    journey.observations["overwrites"] = written
+
+
+@then("both nodes return the last overwrite")
+def last_overwrite(journey: Journey) -> None:
+    for node in journey.nodes.values():
+        journey.check(node, "overwritten", "revision-4")
+
+
+async def stored_versions(data_dir: Path, address: Address) -> tuple[list, object]:
+    partitioner = Partitioner(hashspace=HashSpace(bits=128), pshift=17, gshift=2)
+    storage = LmdbStorageProvider().create(
+        StorageConfig(data_dir=str(data_dir), group_size="8Mi")
+    )
+    try:
+        local = LocalStore(storage, partitioner, build_noop_telemetry())
+        keys = [key for key in await local.keys() if key.address == address]
+        assert keys, f"no stored version of {address} in {data_dir}"
+        pid = keys[0].pid.value
+        roots = await local.roots([pid])
+        return sorted(
+            (k.ts.wall_ms, k.ts.counter, k.ts.node_id) for k in keys
+        ), roots.get(pid)
+    finally:
+        await storage.close()
+
+
+@then("after stopping both nodes each replica stores the same two newest versions")
+def bounded_history(journey: Journey) -> None:
+    for node in journey.nodes.values():
+        journey.stop(node)
+    serializer = MsgPackSerializer()
+    address = Address(
+        key=serializer.encode("overwritten"), namespace=serializer.encode("journey")
+    )
+    expected = sorted(journey.observations["overwrites"])[-2:]
+    observed = [
+        asyncio.run(stored_versions(journey.root / f"data-{name}", address))
+        for name in journey.nodes
+    ]
+    for versions, _ in observed:
+        assert versions == expected, versions
+    assert observed[0][1] == observed[1][1], observed
+
+
 @given("a surviving value and a deleted value")
 def persisted_values(journey: Journey) -> None:
     a = journey.nodes["A"]
@@ -223,6 +284,66 @@ def persisted_values(journey: Journey) -> None:
     journey.kv(a, "delete", "deleted")
     journey.check(a, "deleted", None)
     journey.observations["identity"] = journey.inspect(a)
+
+
+def configure_immediate_handoff(path: Path) -> None:
+    config = path.read_text(encoding="utf-8")
+    assert "grace = 120.0" in config
+    path.write_text(config.replace("grace = 120.0", "grace = 0.0"), encoding="utf-8")
+
+
+@given("two ready nodes configured for immediate handoff")
+def ready_nodes_for_drain(journey: Journey) -> None:
+    configured(journey)
+    a = journey.nodes["A"]
+    configure_immediate_handoff(a.config)
+    journey.start(a)
+    wait_for(lambda: journey.ready(a), "A ready", timeout=30)
+    b = journey.configure("B", seed=a.peer)
+    configure_immediate_handoff(b.config)
+    journey.start(b)
+    wait_for(lambda: journey.probe(b, "peer"), "B peer endpoint", timeout=30)
+    result = journey.ctl_result(b, "node", "join", b.peer, "--seeds", a.peer)
+    assert result.returncode == 0, result.stdout + result.stderr
+    converged(journey)
+
+
+@given("a value written through the node to drain")
+def value_before_drain(journey: Journey) -> None:
+    journey.put(journey.nodes["B"], "drain-key", "survives")
+
+
+@when("I request the drain of that node")
+def request_drain(journey: Journey) -> None:
+    b = journey.nodes["B"]
+    result = journey.ctl_result(b, "node", "drain", b.peer)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Drain operation requested" in result.stdout
+
+
+@then("the drained node becomes idle and the other node retains the value")
+def drain_complete(journey: Journey) -> None:
+    a, b = journey.nodes["A"], journey.nodes["B"]
+    wait_for(
+        lambda: journey.inspect(b)["self_member"]["phase"] == "IDLE",
+        "B drain reaches IDLE",
+        timeout=120,
+    )
+    journey.stop(b)
+    wait_for(lambda: journey.check(a, "drain-key", "survives"), "data remains on A")
+
+
+@when("I request the only node to drain")
+def request_single_node_drain(journey: Journey) -> None:
+    node = journey.nodes["A"]
+    result = journey.ctl_result(node, "node", "drain", node.peer)
+    assert result.returncode != 0
+    assert "Cannot drain without another node" in result.stderr
+
+
+@then("the drain is rejected and the node stays ready")
+def single_node_stays_ready(journey: Journey) -> None:
+    assert journey.ready(journey.nodes["A"])
 
 
 @when("I stop and restart the node using the same configuration and storage")
@@ -325,6 +446,34 @@ def under_replicated(journey: Journey) -> None:
         "-w",
         "2",
     )
+
+
+@when("I write with a quorum above the configured replication factor")
+def impossible_quorum(journey: Journey) -> None:
+    journey.observations["invalid-quorum"] = journey.ctl_result(
+        journey.nodes["A"],
+        "put",
+        "impossible",
+        "not-written",
+        "--namespace",
+        "journey",
+        "--namespace-type",
+        "str",
+        "--value-type",
+        "str",
+        "-w",
+        "4",
+    )
+
+
+@then("the write is rejected before the value is created")
+def impossible_quorum_rejected(journey: Journey) -> None:
+    result = journey.observations["invalid-quorum"]
+    output = result.stdout + result.stderr
+
+    assert result.returncode != 0
+    assert "quorum 4 is out of range [1, 3]" in output
+    journey.check(journey.nodes["A"], "impossible", None)
 
 
 @then("the write fails but the value is readable and the handle resumes it")

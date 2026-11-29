@@ -12,11 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+from tourillon.core.models.validator import validate_node_id
 from tourillon.core.spaces.vnode import VNode
+from tourlib.exceptions import ValidationError
+from tourlib.validation import require_str
+
+_TOKEN = re.compile(r"(?:0[xX])?[0-9a-fA-F]{1,32}")
 
 
 class MemberPhase(StrEnum):
@@ -38,6 +44,20 @@ class Member:
     phase: MemberPhase
     tokens: tuple[str, ...]
 
+    def __post_init__(self) -> None:
+        validate_node_id(self.node_id, "member.node_id")
+        if not isinstance(self.peer_address, str) or not self.peer_address:
+            raise ValidationError("member.peer_address must be a non-empty string")
+        if type(self.epoch) is not int or not 0 <= self.epoch < 2**64:
+            raise ValidationError("member.epoch must be an unsigned 64-bit integer")
+        if not isinstance(self.phase, MemberPhase):
+            raise ValidationError("member.phase is invalid")
+        if not isinstance(self.tokens, tuple) or any(
+            not isinstance(token, str) or _TOKEN.fullmatch(token) is None
+            for token in self.tokens
+        ):
+            raise ValidationError("member.tokens must contain 128-bit hex strings")
+
     @property
     def vnodes(self) -> list[VNode]:
         return [
@@ -58,14 +78,18 @@ class Member:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Member":
-        epoch = int(data["epoch"])
-        if epoch < 0:
-            raise ValueError(f"invalid member fields: epoch={epoch}")
+        tokens = data.get("tokens", [])
+        if not isinstance(tokens, list):
+            raise ValidationError("member.tokens must be a list")
+        try:
+            phase = MemberPhase(data.get("phase"))
+        except (ValueError, TypeError) as exc:
+            raise ValidationError("member.phase is invalid") from exc
 
         return Member(
-            node_id=data["node_id"],
-            peer_address=data["peer_address"],
-            epoch=epoch,
-            phase=MemberPhase(data["phase"]),
-            tokens=tuple(data.get("tokens", [])),
+            node_id=require_str(data, "node_id"),
+            peer_address=require_str(data, "peer_address"),
+            epoch=data.get("epoch"),
+            phase=phase,
+            tokens=tuple(tokens),
         )

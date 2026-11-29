@@ -26,6 +26,7 @@ from tourillon.bootstrap.main import app
 from tourillon.core.config import ClientConfigGenerator
 from tourlib import ClientConfig
 from tourlib.adapter import CryptographyMtlsAdapter, TomlPersistence
+from tourlib.exceptions import UnknownContextError
 
 
 @pytest.mark.tourillon
@@ -68,8 +69,8 @@ def test_generate_client_config_use_case_writes_toml_with_base64_material(
         "auth": "tourctl-a",
     }
     assert doc["clusters"]["tourctl-a"] == {
-        "client": "127.0.0.1:9000",
-        "peer": "127.0.0.1:9001",
+        "client": "127.0.0.1:7000",
+        "peer": "127.0.0.1:7001",
     }
     assert base64.b64decode(auth["ca_data"]).startswith(b"-----BEGIN CERTIFICATE-----")
     assert cert_pem.startswith(b"-----BEGIN CERTIFICATE-----")
@@ -174,6 +175,10 @@ def test_cli_tourillon_config_client(tmp_path: Path) -> None:
     assert "contexts" in doc
     assert "clusters" in doc
     assert "auth" in doc
+    assert doc["clusters"]["tourillon-cli-client"] == {
+        "client": "127.0.0.1:7000",
+        "peer": "127.0.0.1:7001",
+    }
 
 
 @pytest.mark.tourillon
@@ -244,6 +249,8 @@ def test_client_config_roundtrip_multi_cluster_schema() -> None:
 
     assert config.current_context == "prod-eu"
     assert config.context("staging-us").namespace == "sandbox"
+    with pytest.raises(UnknownContextError, match="missing"):
+        config.context("missing")
     assert config.cluster("staging-us").peer == "us-staging.tourillon.io:9001"
     assert config.auth_config().ca_data == "Y2E="
 

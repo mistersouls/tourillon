@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import msgpack
 import pytest
 
 from tourlib.adapter import DefaultSerializer, MsgPackSerializer
@@ -40,6 +41,15 @@ def test_msgpack_serializer_decode_rejects_invalid_payload() -> None:
 
     with pytest.raises(ValueError, match="decode msgpack"):
         serializer.decode(b"not-msgpack")
+
+
+@pytest.mark.tourlib
+@pytest.mark.parametrize("value", [msgpack.ExtType(1, b"data"), msgpack.Timestamp(1)])
+def test_msgpack_serializer_rejects_nested_extensions(value: object) -> None:
+    payload = msgpack.packb({"nested": [value]})
+
+    with pytest.raises(ValueError, match="decode msgpack"):
+        MsgPackSerializer().decode(payload)
 
 
 @pytest.mark.tourlib

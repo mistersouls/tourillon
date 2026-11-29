@@ -30,6 +30,7 @@ from tourillon.core.models.validator import (
     validate_log_level,
     validate_node_id,
 )
+from tourlib.constant import MAX_QUORUM
 from tourlib.validation import ValidationError, require_mapping, require_str
 
 
@@ -397,19 +398,35 @@ class GossipConfig:
     @classmethod
     def from_document(cls, document: Mapping[str, Any]) -> "GossipConfig":
         max_fan_out = document.get("max_fan_out", 6)
-        if not isinstance(max_fan_out, int) or max_fan_out < 1:
+        if (
+            isinstance(max_fan_out, bool)
+            or not isinstance(max_fan_out, int)
+            or max_fan_out < 1
+        ):
             raise ValidationError("gossip.max_fan_out must be an integer >= 1")
 
         hop_limit = document.get("hop_limit", 3)
-        if not isinstance(hop_limit, int) or hop_limit < 1:
+        if (
+            isinstance(hop_limit, bool)
+            or not isinstance(hop_limit, int)
+            or hop_limit < 1
+        ):
             raise ValidationError("gossip.hop_limit must be an integer >= 1")
 
         ae_interval = document.get("ae_interval", 30.0)
-        if not isinstance(ae_interval, int | float) or ae_interval <= 0:
+        if (
+            isinstance(ae_interval, bool)
+            or not isinstance(ae_interval, int | float)
+            or ae_interval <= 0
+        ):
             raise ValidationError("gossip.ae_interval must be a number > 0")
 
         stop_drain_timeout = document.get("stop_drain_timeout", 5.0)
-        if not isinstance(stop_drain_timeout, int | float) or stop_drain_timeout <= 0:
+        if (
+            isinstance(stop_drain_timeout, bool)
+            or not isinstance(stop_drain_timeout, int | float)
+            or stop_drain_timeout <= 0
+        ):
             raise ValidationError("gossip.stop_drain_timeout must be a number > 0")
 
         return cls(
@@ -444,11 +461,11 @@ class TransportPoolConfig:
     @classmethod
     def from_document(cls, document: Mapping[str, Any]) -> "TransportPoolConfig":
         min_size = document.get("min_size", 32)
-        if not isinstance(min_size, int) or min_size < 0:
+        if isinstance(min_size, bool) or not isinstance(min_size, int) or min_size < 0:
             raise ValidationError("transport.pool.min_size must be an integer >= 0")
 
         max_size = document.get("max_size", 256)
-        if not isinstance(max_size, int) or max_size < 1:
+        if isinstance(max_size, bool) or not isinstance(max_size, int) or max_size < 1:
             raise ValidationError("transport.pool.max_size must be an integer >= 1")
 
         if min_size > max_size:
@@ -457,11 +474,19 @@ class TransportPoolConfig:
             )
 
         max_overflow = document.get("max_overflow", 8)
-        if not isinstance(max_overflow, int) or max_overflow < 0:
+        if (
+            isinstance(max_overflow, bool)
+            or not isinstance(max_overflow, int)
+            or max_overflow < 0
+        ):
             raise ValidationError("transport.pool.max_overflow must be an integer >= 0")
 
         idle_ttl = document.get("idle_ttl", 60 * 10)
-        if not isinstance(idle_ttl, int | float) or idle_ttl <= 0:
+        if (
+            isinstance(idle_ttl, bool)
+            or not isinstance(idle_ttl, int | float)
+            or idle_ttl <= 0
+        ):
             raise ValidationError("transport.pool.idle_ttl must be a number > 0")
 
         return cls(
@@ -495,7 +520,7 @@ class TransportConfig:
 
 @dataclass(frozen=True)
 class ReadRepairConfig:
-    """Read repair runtime options."""
+    """Deprecated compatibility settings; read repair no longer uses them."""
 
     enabled: bool = True
     concurrency: int = 16
@@ -568,37 +593,136 @@ class RepairConfig:
 
 
 @dataclass(frozen=True)
+class AeConfig:
+    sweep_period: float = 600.0
+    min_interval: float = 1.0
+    pids_per_cycle: int = 4096
+    concurrency: int = 4
+    jitter: float = 0.2
+    grace: float = 120.0
+    keys_per_request: int = 1024
+    max_batch_bytes: int = 4 * 1024 * 1024
+    max_repairs_per_cycle: int = 10_000
+    max_keys_per_cycle: int = 1_000_000
+
+    def to_document(self) -> dict[str, Any]:
+        return {
+            "sweep_period": self.sweep_period,
+            "min_interval": self.min_interval,
+            "pids_per_cycle": self.pids_per_cycle,
+            "concurrency": self.concurrency,
+            "jitter": self.jitter,
+            "grace": self.grace,
+            "keys_per_request": self.keys_per_request,
+            "max_batch_bytes": self.max_batch_bytes,
+            "max_repairs_per_cycle": self.max_repairs_per_cycle,
+            "max_keys_per_cycle": self.max_keys_per_cycle,
+        }
+
+    @classmethod
+    def from_document(cls, document: Mapping[str, Any]) -> "AeConfig":
+        return cls(
+            sweep_period=cls._ae_number(document, "sweep_period", 600.0, minimum=1.0),
+            min_interval=cls._ae_number(document, "min_interval", 1.0, minimum=0.01),
+            pids_per_cycle=cls._ae_int(document, "pids_per_cycle", 4096, minimum=1),
+            concurrency=cls._ae_int(document, "concurrency", 4, minimum=1),
+            jitter=cls._ae_number(document, "jitter", 0.2, minimum=0.0, maximum=1.0),
+            grace=cls._ae_number(document, "grace", 120.0, minimum=0.0),
+            keys_per_request=cls._ae_int(document, "keys_per_request", 1024, minimum=1),
+            max_batch_bytes=cls._ae_int(
+                document, "max_batch_bytes", 4 * 1024 * 1024, minimum=1
+            ),
+            max_repairs_per_cycle=cls._ae_int(
+                document, "max_repairs_per_cycle", 10_000, minimum=1
+            ),
+            max_keys_per_cycle=cls._ae_int(
+                document, "max_keys_per_cycle", 1_000_000, minimum=2
+            ),
+        )
+
+    @staticmethod
+    def _ae_number(
+        document: Mapping[str, Any],
+        name: str,
+        default: float,
+        *,
+        minimum: float,
+        maximum: float | None = None,
+        prefix: str = "placement.antientropy.",
+    ) -> float:
+        value = document.get(name, default)
+
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise ValidationError(f"{prefix}{name} must be a number")
+
+        if value < minimum or (maximum is not None and value > maximum):
+            bound = f">= {minimum}" if maximum is None else f"in [{minimum}, {maximum}]"
+            raise ValidationError(f"{prefix}{name} must be {bound}")
+
+        return float(value)
+
+    @staticmethod
+    def _ae_int(
+        document: Mapping[str, Any],
+        name: str,
+        default: int,
+        minimum: int,
+        prefix: str = "placement.antientropy.",
+    ) -> int:
+        value = document.get(name, default)
+
+        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            raise ValidationError(f"{prefix}{name} must be an integer >= {minimum}")
+
+        return value
+
+
+@dataclass(frozen=True)
 class PlacementConfig:
     """Placement runtime options."""
 
     replication_factor: int = 3
     read_repair: ReadRepairConfig = field(default_factory=ReadRepairConfig)
     repair: RepairConfig = field(default_factory=RepairConfig)
+    antientropy: AeConfig = field(default_factory=AeConfig)
 
     def to_document(self) -> dict[str, Any]:
         return {
             "replication_factor": self.replication_factor,
             "read_repair": self.read_repair.to_document(),
             "repair": self.repair.to_document(),
+            "antientropy": self.antientropy.to_document(),
         }
 
     @classmethod
     def from_document(cls, document: Mapping[str, Any]) -> "PlacementConfig":
         replication_factor = document.get("replication_factor", 3)
-        if not isinstance(replication_factor, int) or replication_factor < 1:
+        if (
+            isinstance(replication_factor, bool)
+            or not isinstance(replication_factor, int)
+            or not 1 <= replication_factor <= MAX_QUORUM
+        ):
             raise ValidationError(
-                "placement.replication_factor must be an integer >= 1"
+                f"placement.replication_factor must be an integer in [1, {MAX_QUORUM}]"
             )
+
         read_repair_doc = document.get("read_repair", {})
         if not isinstance(read_repair_doc, Mapping):
             raise ValidationError("placement.read_repair must be a table")
+
         repair_doc = document.get("repair", {})
         if not isinstance(repair_doc, Mapping):
             raise ValidationError("placement.repair must be a table")
+
+        ae_doc = document.get("antientropy", {})
+        if not isinstance(ae_doc, Mapping):
+            raise ValidationError("placement.antientropy must be a table")
+
         return cls(
             replication_factor=replication_factor,
             read_repair=ReadRepairConfig.from_document(read_repair_doc),
             repair=RepairConfig.from_document(repair_doc),
+            antientropy=AeConfig.from_document(ae_doc),
         )
 
 

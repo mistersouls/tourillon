@@ -24,10 +24,35 @@ import pytest
 from tests.helpers import generate_ca, start_envelope_server
 from tourclient.exception import RequestRejectedError
 from tourctl.bootstrap.main import app
-from tourctl.core.kv import kv_delete, kv_get, kv_put, kv_repair
+from tourctl.core.kv import _parse_typed_value, kv_delete, kv_get, kv_put, kv_repair
 from tourillon.core.config import ClientConfigGenerator
 from tourlib.adapter import CryptographyMtlsAdapter, MsgPackSerializer, TomlPersistence
 from tourlib.envelope import Envelope, replay_envelope
+
+
+@pytest.mark.tourctl
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("1", 1),
+        ("0", 0),
+        ("yes", "yes"),
+        ("on", "on"),
+        ("true", True),
+        ("false", False),
+    ],
+)
+def test_auto_type_inference_is_unambiguous(value: str, expected: object) -> None:
+    result = _parse_typed_value(value, "auto")
+    assert result == expected
+    assert type(result) is type(expected)
+
+
+@pytest.mark.tourctl
+def test_explicit_boolean_type_keeps_convenient_aliases() -> None:
+    assert _parse_typed_value("yes", "bool") is True
+    with pytest.raises(ValueError, match="invalid bool"):
+        _parse_typed_value("maybe", "bool")
 
 
 async def _build_tourconf(

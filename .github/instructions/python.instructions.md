@@ -23,6 +23,34 @@ Never add `__all__` outside `__init__.py`.
 - Use `Protocol` for ports, `@dataclass(frozen=True)` for value objects and wire models, `enum.Enum` for closed sets.
 - Keep cyclomatic complexity `<= 8` per function (`C901`). Extract a private helper rather than adding another branch.
 - Private module/class members are `_`-prefixed; public surface stays intentionally small.
+- Inside instance methods, call private helpers through `self` (for example,
+  `self._decode_hint(...)`), not through the concrete class name. Do not make a
+  caller static just to invoke a private helper through the class.
+- Use `@staticmethod` when a method needs neither instance nor class access.
+  Use `@classmethod` with `cls` when it needs class access but not instance
+  access. Use an instance method when it needs `self`.
+
+## Readability inside functions
+
+Actively review the visual rhythm of every function you write or modify;
+Black does not insert the blank lines needed to separate logical steps.
+Do not pack a function body into one solid block. Add a single blank line
+where it helps the reader distinguish preparation, validation, processing,
+side effects and the result, following the surrounding code:
+
+- before and after every block statement (`if`, `for`, `while`, `try`, `with`,
+  `async for`, `async with`, `match`);
+- around a statement that spans several lines (a multi-line call or literal is
+  a step of its own);
+- before the final `return` / `raise` of a body of three or more statements;
+- a comment belongs to the statement below it: put the blank line above the
+  comment, not between them.
+
+Keep tightly coupled one-liners together (`x = ...; y = f(x)`), never put a
+blank line right after a docstring or a block opener, and do not add more than
+one blank line in a row. Bodies of one or two statements stay compact.
+Use judgment instead of inserting blank lines mechanically: the goal is to
+make related statements easy to scan as groups without fragmenting the code.
 
 ## Docstrings
 

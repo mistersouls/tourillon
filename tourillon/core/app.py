@@ -86,6 +86,7 @@ class Application:
         logger.info("Creating manager for node '%s'", config.node.id)
         tls_server = await config.tls_server()
         tls_client = await config.tls_client()
+
         manager = Manager(
             config=config,
             peer_dispatcher=self.peer_dispatcher,

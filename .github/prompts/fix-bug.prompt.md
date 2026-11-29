@@ -19,10 +19,10 @@ Read `AGENTS.md` and the `.github/instructions/` file matching the area you are 
 
 ## Distributed-systems review checklist
 
-When the fix touches the replication, membership or transfer paths, confirm:
+When the fix touches the replication, membership or anti-entropy paths, confirm:
 
 - Conflict comparison remains a **total order** and is identical on every node.
-- Operations are **idempotent** on retry; a replayed write or chunk cannot duplicate or lose data.
+- Operations are **idempotent** on retry; a replayed write or AE batch cannot duplicate or lose data.
 - Membership updates are **monotonic** — applying a stale update must not regress a member's phase.
 - Every network call has a timeout; every background task is cancelled and awaited on shutdown.
 - Failures are logged with context (node id, correlation id) and never silently swallowed.

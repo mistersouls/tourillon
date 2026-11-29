@@ -13,20 +13,23 @@
 # limitations under the License.
 
 from dataclasses import dataclass
+from functools import total_ordering
 from typing import Any
 
 from tourlib.utils import BytesWalker
 from tourlib.validation import validate_node_id_size
 
+WALL_MS_SIZE = 8
+COUNTER_SIZE = 2
 
-@dataclass(frozen=True, order=True, eq=True, slots=True)
+
+@total_ordering
+@dataclass(frozen=True, eq=True, slots=True)
 class HLCTimestamp:
     """Immutable hybrid logical clock timestamp.
 
-    Total order: (wall_ms, counter, node_id) -- lexicographic. Two timestamps
-    from different nodes that share the same (wall_ms, counter) are still
-    distinct because node_id is included. The ordering is preserved when
-    serialising to bytes for use as ordered index keys.
+    Total order follows the encoded fields: wall_ms, counter, UTF-8 node ID
+    length and node ID bytes. This matches the ordering of storage index keys.
 
     Advance timestamps by calling HLCClock.tick() or HLCClock.update(); never
     construct HLCTimestamp directly in application code.
@@ -38,6 +41,12 @@ class HLCTimestamp:
 
     def __post_init__(self) -> None:
         validate_node_id_size(self.node_id)
+
+    def __lt__(self, other: object) -> bool:
+        if not isinstance(other, HLCTimestamp):
+            return NotImplemented
+
+        return self.to_bytes() < other.to_bytes()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -62,8 +71,8 @@ class HLCTimestamp:
         node_id = self.node_id.encode("utf-8")
         node_id_len = len(node_id)
         return (
-            self.wall_ms.to_bytes(8, "big")
-            + self.counter.to_bytes(2, "big")
+            self.wall_ms.to_bytes(WALL_MS_SIZE, "big")
+            + self.counter.to_bytes(COUNTER_SIZE, "big")
             + node_id_len.to_bytes(2, "big")
             + node_id
         )
@@ -75,7 +84,7 @@ class HLCTimestamp:
 
     @classmethod
     def walk(cls, walker: BytesWalker) -> "HLCTimestamp":
-        wall_ms = walker.read_int(8, "hlc wall_ms")
-        counter = walker.read_int(2, "hlc counter")
+        wall_ms = walker.read_int(WALL_MS_SIZE, "hlc wall_ms")
+        counter = walker.read_int(COUNTER_SIZE, "hlc counter")
         node_id = walker.read_field("hlc node_id").decode("utf-8")
         return cls(wall_ms=wall_ms, counter=counter, node_id=node_id)

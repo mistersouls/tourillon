@@ -24,7 +24,12 @@ from tourctl.core.inspect import (
     _merge_members,
     _render_text,
 )
-from tourlib.exceptions import ProtocolError, ResponseError, ValidationError
+from tourlib.exceptions import (
+    ProtocolError,
+    ResponseError,
+    UnknownContextError,
+    ValidationError,
+)
 from tourlib.models.inspect import (
     MemberInspect,
     NodeInfo,
@@ -59,8 +64,8 @@ def _node_info(*, members: tuple[MemberInspect, ...]) -> NodeInfo:
             "ae_diverged": 0,
             "last_ae_peer": None,
             "last_ae_at": None,
-            "bootstrap_ok": 1,
-            "bootstrap_err": 0,
+            "bootstrap_ok_total": 1,
+            "bootstrap_err_total": 0,
             "last_hot_failure": None,
             "last_ae_failure": None,
             "last_stop_failure": None,
@@ -77,8 +82,8 @@ def _node_info(*, members: tuple[MemberInspect, ...]) -> NodeInfo:
             None,
             "Unable to load the Tourillon client config",
         ),
-        (KeyError("clusters.default"), None, "Missing client configuration entry"),
-        (KeyError("prod"), "prod", "Unknown client context 'prod'"),
+        (KeyError("clusters.default"), None, "Missing expected entry"),
+        (UnknownContextError("prod"), "prod", "Unknown client context 'prod'"),
         (ValidationError("bad"), None, "Invalid Tourillon client configuration"),
         (
             ssl.SSLError("bad tls"),
