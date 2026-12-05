@@ -1,0 +1,128 @@
+# Copyright 2026 Tourillon Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import asyncio
+from collections.abc import Awaitable, Callable, Iterable
+from typing import Any
+
+from tourillon.core.ae.reconciler import AeReconciler
+from tourillon.core.ae.view import build_view
+from tourillon.core.gossip.gossiper import Gossiper
+from tourillon.core.gossip.topology import Topology, TopologyManager
+from tourillon.core.models.state import NodeState
+from tourillon.core.partition.partitioner import Partitioner
+from tourlib.models.status import Failure, GossipStatus, NodeStatus, RingStatus
+
+
+class NodeStatusReporter:
+    """Report the state of this node only, from its local view and counters.
+
+    Identity comes from the persisted node state rather than the membership
+    registry: a node that has not published itself yet, such as an IDLE node
+    waiting for a join, still reports its own phase and epoch.
+    """
+
+    def __init__(
+        self,
+        node_id: str,
+        address: str,
+        load_state: Callable[[], Awaitable[NodeState]],
+        gossiper: Gossiper,
+        reconciler: AeReconciler,
+        partitioner: Partitioner,
+        topologymgr: TopologyManager,
+        replication_factor: int,
+    ) -> None:
+        self._node_id = node_id
+        self._address = address
+        self._load_state = load_state
+        self._gossiper = gossiper
+        self._reconciler = reconciler
+        self._partitioner = partitioner
+        self._topologymgr = topologymgr
+        self._rf = replication_factor
+
+    async def status(self) -> NodeStatus:
+        state = await self._load_state()
+        topology = await self._topologymgr.snapshot()
+        ring = await asyncio.to_thread(self._ring, topology)
+
+        return NodeStatus(
+            observed_at=NodeStatus.now_iso(),
+            node_id=self._node_id,
+            address=self._address,
+            phase=state.phase.value.upper(),
+            epoch=state.epoch,
+            ring=ring,
+            gossip=self._gossip(len(topology.registry)),
+            replica=self._reconciler.status(),
+        )
+
+    def _ring(self, topology: Topology) -> RingStatus:
+        """Count the partitions whose replica set includes this node, in any rank."""
+        view = build_view(self._node_id, topology, self._partitioner, self._rf)
+        pid_ranges = _intervals(
+            pid
+            for pid, replicas in enumerate(view.replicas)
+            if self._node_id in replicas
+        )
+
+        return RingStatus(
+            total_partitions=self._partitioner.total_partitions,
+            replicated_partitions=sum(last - first + 1 for first, last in pid_ranges),
+            vnode_ranges=sum(
+                1 for vnode in topology.ring if vnode.node_id == self._node_id
+            ),
+            pid_ranges=pid_ranges,
+        )
+
+    def _gossip(self, members: int) -> GossipStatus:
+        snapshot = self._gossiper.status()
+        stats = snapshot["stats"]
+        failures = snapshot["last_failures"]
+
+        return GossipStatus(
+            members=members,
+            hot_running=snapshot["hot_running"],
+            ae_running=snapshot["ae_running"],
+            ae_cycles=stats["ae_cycles_total"],
+            ae_diverged=stats["ae_diverged"],
+            last_ae_peer=stats["last_ae_peer"],
+            last_ae_at=stats["last_ae_at"],
+            bootstrap_ok=stats["bootstrap_ok_total"],
+            bootstrap_err=stats["bootstrap_err_total"],
+            last_hot_failure=_failure(failures["hot"]),
+            last_ae_failure=_failure(failures["ae"]),
+            last_stop_failure=_failure(failures["stop"]),
+        )
+
+
+def _intervals(pids: Iterable[int]) -> tuple[tuple[int, int], ...]:
+    """Merge ascending partition ids into inclusive, disjoint intervals."""
+    intervals: list[tuple[int, int]] = []
+
+    for pid in pids:
+        if intervals and pid == intervals[-1][1] + 1:
+            intervals[-1] = (intervals[-1][0], pid)
+        else:
+            intervals.append((pid, pid))
+
+    return tuple(intervals)
+
+
+def _failure(record: dict[str, Any]) -> Failure | None:
+    if not record["error"] or not record["at"]:
+        return None
+
+    return Failure(record["error"], record["at"])

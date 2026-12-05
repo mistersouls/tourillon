@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from tourillon.core.ae.goal import Goal, GoalKind
 from tourillon.core.ae.obligations import ObligationQueue
 from tourillon.core.ae.reconciler import AeReconciler, Unit
 from tourillon.core.config import StorageConfig
@@ -199,6 +200,78 @@ async def test_reconciler_exchanges_missing_versions_in_both_directions(peers) -
     assert (await left.roots([1])) == (await right.roots([1]))
 
 
+@pytest.mark.parametrize(
+    ("kind", "counted"),
+    [
+        ("sync_in", "incoming"),
+        ("sync_out", "outgoing"),
+        ("sweep", None),
+        ("handoff", None),
+    ],
+)
+async def test_goal_counts_only_transfers_serving_its_kind(
+    peers, kind: GoalKind, counted: str | None
+) -> None:
+    local, reconciler, _, _ = peers["node-a"]
+    remote, _, _, _ = peers["node-b"]
+    records = {
+        "incoming": _record(b"incoming", 32),
+        "outgoing": _record(b"outgoing", 48),
+    }
+    await remote.put(records["incoming"])
+    await local.put(records["outgoing"])
+    view = await reconciler.tracker.wait_ready()
+    goal = Goal(kind)
+    sync = reconciler._session("node-b", view, asyncio.Event(), 10_000, goal)
+
+    await sync.sync_pid(1)
+
+    expected = 0 if counted is None else records[counted].size()
+    keys = [record.key for record in records.values()]
+    both = (list(records.values()), 2)
+
+    assert goal.kind == kind
+    assert goal.snapshot().bytes_transferred == expected
+    assert await local.read_records(keys, 10000) == both
+    assert await remote.read_records(keys, 10000) == both
+
+
+async def test_reconciler_status_reports_exchanges_and_admission(peers) -> None:
+    left, reconciler, _, _ = peers["node-a"]
+    right, _, _, _ = peers["node-b"]
+    first, second = _record(b"left", 16), _record(b"right", 32)
+    await left.put(first)
+    await right.put(second)
+
+    view = await reconciler.tracker.wait_ready()
+    await reconciler.run_unit(Unit("node-b", (1,)), view, asyncio.Event())
+    status = reconciler.status()
+
+    assert (status.delivery_running, status.sweep_running) == (False, False)
+    assert (status.view_available, status.admission_open) == (True, True)
+    assert (status.sessions, status.diverged) == (1, 1)
+    assert (status.pulled_versions, status.pushed_versions) == (1, 1)
+    assert status.pulled_bytes == second.size()
+    assert status.pushed_bytes == first.size()
+    assert (status.queued, status.in_flight) == (0, 0)
+    assert status.last_failure is None
+
+
+async def test_reconciler_status_reports_closed_admission_and_last_failure(
+    peers,
+) -> None:
+    _, reconciler, _, _ = peers["node-a"]
+    reconciler.gate.clear()
+    await reconciler.tracker.stop()
+    reconciler._stats.failed(RuntimeError("peer unreachable"))  # noqa: SLF001
+
+    status = reconciler.status()
+
+    assert (status.view_available, status.admission_open) == (False, False)
+    assert status.last_failure is not None
+    assert "peer unreachable" in status.last_failure.message
+
+
 async def test_reconciler_converges_after_puts_beyond_retention(peers) -> None:
     left, reconciler, _, _ = peers["node-a"]
     right, _, _, _ = peers["node-b"]
@@ -245,7 +318,9 @@ async def test_sync_pid_accepts_cutoff_in_first_bucket(peers) -> None:
     left, reconciler, _, _ = peers["node-a"]
     await left.put(_record(b"recent", 16))
     view = await reconciler.tracker.wait_ready()
-    sync = reconciler._session("node-b", view, asyncio.Event(), cutoff_ms=0)
+    sync = reconciler._session(
+        "node-b", view, asyncio.Event(), cutoff_ms=0, goal=Goal("sweep")
+    )
 
     await sync.sync_pid(1)
 
@@ -272,9 +347,24 @@ async def test_sync_in_waits_for_and_copies_source_versions(peers) -> None:
     record = _record(b"source", 16)
     await source.put(record)
 
-    await asyncio.wait_for(reconciler.sync_in(), timeout=3)
+    goal = Goal("sync_in")
+    await asyncio.wait_for(reconciler.sync(goal), timeout=3)
 
+    assert goal.snapshot().bytes_transferred == record.size()
     assert await destination.read_records([record.key], 10000) == ([record], 1)
+
+
+@pytest.mark.parametrize("kind", ["sweep", "handoff"])
+async def test_sync_rejects_goals_the_reconciler_schedules_itself(
+    peers, kind: GoalKind
+) -> None:
+    _, reconciler, _, _ = peers["node-b"]
+    goal = Goal(kind)
+
+    with pytest.raises(ValueError, match=f"ae.sync cannot serve a {kind} goal"):
+        await asyncio.wait_for(reconciler.sync(goal), timeout=1)
+
+    assert goal.snapshot().bytes_transferred == 0
 
 
 @pytest.mark.parametrize("serving", [True, False])
@@ -416,13 +506,15 @@ async def test_pull_rejects_foreign_record_without_applying_it(peers) -> None:
     assert destination.foreign(foreign)
     await source.put(foreign)
     view = await reconciler.tracker.wait_ready()
-    sync = reconciler._session("node-a", view, asyncio.Event(), cutoff_ms=0)
+    goal = Goal("sync_in")
+    sync = reconciler._session("node-a", view, asyncio.Event(), 0, goal)
     scope = Scope((1,), view.hash((1,)), destination.retention_versions)
 
     with pytest.raises(ValueError, match="wrong partition"):
         await sync._pull(scope, [foreign.key])
 
     assert await destination.read_records([foreign.key], 10000) == ([], 1)
+    assert goal.snapshot().bytes_transferred == 0
 
 
 @pytest.mark.parametrize("invalid", ["non_owned", "unrequested", "duplicate", "count"])
@@ -451,13 +543,15 @@ async def test_pull_rejects_malformed_fetch_response(
 
     monkeypatch.setattr(peer, "request", malformed)
     view = await reconciler.tracker.wait_ready()
-    sync = reconciler._session("node-a", view, asyncio.Event(), cutoff_ms=0)
+    goal = Goal("sync_in")
+    sync = reconciler._session("node-a", view, asyncio.Event(), 0, goal)
     scope = Scope((1,), view.hash((1,)), destination.retention_versions)
 
     with pytest.raises(ValueError):
         await sync._pull(scope, [record.key])
 
     assert await destination.read_records([record.key], 10000) == ([], 1)
+    assert goal.snapshot().bytes_transferred == 0
 
 
 async def test_push_rejects_mismatched_retention_policy(peers, caplog) -> None:

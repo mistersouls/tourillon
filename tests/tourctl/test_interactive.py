@@ -122,6 +122,9 @@ def test_interactive_prompt_has_history_and_tab_completion() -> None:
         ("/get key", 2, []),
         ("/get ", 5, []),
         ("/help get ", 10, []),
+        ("/node j", 7, ["oin "]),
+        ("/node drain", 11, [" "]),
+        ("/help node d", 12, ["rain"]),
         ("/unknown", 8, []),
     ],
 )
@@ -167,7 +170,11 @@ async def test_tab_completes_only_the_common_prefix_until_a_match_is_selected(
         )
 
     assert menus == [
-        ("/", None, ["/put", "/get", "/delete", "/repair", "/help", "/exit", "/quit"])
+        (
+            "/",
+            None,
+            ["/put", "/get", "/delete", "/repair", "/node", "/help", "/exit", "/quit"],
+        )
     ]
     assert result == expected
 
@@ -341,7 +348,7 @@ async def test_interactive_dispatch_handles_help_exit_and_context_options(
 
     assert await _dispatch_line(app, shell, "/help", output)
     assert capsys.readouterr().out == (
-        "\nInteractive commands: /put, /get, /delete, /repair, /help, /exit\n\n"
+        "\nInteractive commands: /put, /get, /delete, /repair, /node, /help, /exit\n\n"
     )
 
     assert await _dispatch_line(app, shell, "/put --context other key value", output)
@@ -358,6 +365,28 @@ async def test_interactive_dispatch_handles_help_exit_and_context_options(
     assert await _dispatch_line(app, shell, "", output)
     assert not await _dispatch_line(app, shell, "/exit", output)
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.tourctl
+@pytest.mark.parametrize(
+    ("line", "text"),
+    [
+        ("/node", "Node lifecycle"),
+        ("/node drain --help", "--wait"),
+        ("/help node join", "--seeds"),
+        ("/help node bogus", "Unknown help topic"),
+        ("/node join", "ADDRESS"),
+        ("/node drain x --tourconf=bad", "context is fixed"),
+        ("/node drain x --context other", "context is fixed"),
+    ],
+)
+async def test_node_dispatch_and_help_do_not_connect(
+    line: str, text: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    output = ConsoleOutput()
+    shell = InteractiveClientSession(FakeClient([]), output.notice, sleep=_never_sleep)
+    assert await _dispatch_line(app, shell, line, output)
+    assert text.casefold() in capsys.readouterr().out.casefold()
 
 
 @pytest.mark.tourctl

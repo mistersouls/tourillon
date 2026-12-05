@@ -16,7 +16,6 @@ import asyncio
 import contextlib
 import signal
 import ssl
-from collections.abc import AsyncIterator
 
 from tourillon.core.config import TourillonConfig
 from tourillon.core.gossip.gossiper import GossipStats
@@ -32,13 +31,14 @@ from tourillon.core.ports.storage import StorageProvider
 from tourillon.core.probe.detector import FailureDetectorProvider
 from tourillon.core.services.ae import AeService
 from tourillon.core.services.gossip import GossipService
-from tourillon.core.services.inspector import NodeInspector
 from tourillon.core.services.lifecycle import NodeLifecycle
+from tourillon.core.services.membership import MembershipOperation
+from tourillon.core.services.status import NodeStatusReporter
 from tourillon.core.services.storage import StorageService
 from tourillon.core.spaces.hashspace import HashSpace
 from tourillon.core.storage.local import LocalStore
 from tourillon.core.transports.dispatcher import Dispatcher
-from tourlib.models.inspect import NodeInfo, NodeInspectRequest
+from tourlib.models.status import NodeStatus
 from tourlib.port import Persistence, Serializer
 
 
@@ -92,13 +92,6 @@ class Manager:
             partitioner=self._partitioner,
             peer_pool=self._peer_pool,
         )
-        self._inspector = NodeInspector(
-            node_id=self._config.node.id,
-            stats=self._gossip_stats,
-            partitioner=self._partitioner,
-            topologymgr=self._topologymgr,
-            peer_pool=self._peer_pool,
-        )
         self._serializer = serializer
         self._lifecycle = NodeLifecycle(
             config=config,
@@ -114,6 +107,16 @@ class Manager:
             topologymgr=self._topologymgr,
             local_store=self._local_store,
             telemetry=self._telemetry,
+        )
+        self._reporter = NodeStatusReporter(
+            node_id=self._config.node.id,
+            address=config.server_peer.advertise,
+            load_state=self._lifecycle.state,
+            gossiper=self._lifecycle.gossiper,
+            reconciler=self._lifecycle.ae_reconciler,
+            partitioner=self._partitioner,
+            topologymgr=self._topologymgr,
+            replication_factor=config.placement.replication_factor,
         )
         self._gossip = GossipService(
             node_id=self._config.node.id,
@@ -267,12 +270,11 @@ class Manager:
             with contextlib.suppress(NotImplementedError):
                 loop.add_signal_handler(sig, event.set)
 
-    async def inspect(self, request: NodeInspectRequest) -> AsyncIterator[NodeInfo]:
-        async for info in self._inspector.inspect(request):
-            yield info
+    async def status(self) -> NodeStatus:
+        return await self._reporter.status()
 
-    async def join(self, seeds: list[str] | None = None) -> None:
-        await self._lifecycle.join(seeds=seeds)
+    async def join(self, seeds: list[str] | None = None) -> MembershipOperation:
+        return await self._lifecycle.join(seeds=seeds)
 
-    async def drain(self) -> None:
-        await self._lifecycle.drain()
+    async def drain(self) -> MembershipOperation:
+        return await self._lifecycle.drain()

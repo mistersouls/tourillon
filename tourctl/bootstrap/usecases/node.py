@@ -12,40 +12,37 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from cyclopts import App
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
+from typing import Annotated
 
+from cyclopts import App, Parameter
+
+from tourctl.bootstrap.terminal import progress_writer
 from tourctl.bootstrap.usecases.common import GlobalOptions
-from tourctl.core import inspect_node
-from tourctl.core.nodedrain import drain
-from tourctl.core.nodejoin import join
-from tourlib.models.inspect import DEFAULT_INSPECT_LIMIT
+from tourctl.core import node_status
+from tourctl.core.node_operation import OperationOutput, node_operation
 
 node_app = App(name="node", help="Node lifecycle and inspection commands.")
 
 
-@node_app.command(name="inspect")
-async def node_inspect(
+@node_app.command(name="status")
+async def node_status_command(
     address: str,
+    *,
     json: bool = False,
-    phases: list[str] | None = None,
-    probe_statuses: list[str] | None = None,
-    node_id_prefix: str | None = None,
-    only_anomalies: bool = False,
-    limit: int = DEFAULT_INSPECT_LIMIT,
-    cursor: str | None = None,
     opts: GlobalOptions | None = None,
 ) -> str:
-    """Inspect a node over the peer endpoint and render text or JSON output."""
+    """Report the state of one node over the peer endpoint.
+
+    :param address: Peer address of the node to report on.
+    :param json: Print the structured report instead of text.
+    :param opts: Client configuration and context.
+    """
     opts = opts or GlobalOptions()
-    return await inspect_node(
+    return await node_status(
         address=address,
         as_json=json,
-        phases=tuple(phases or ()),
-        probe_statuses=tuple(probe_statuses or ()),
-        node_id_prefix=node_id_prefix,
-        only_anomalies=only_anomalies,
-        limit=limit,
-        cursor=cursor,
         tourconf=opts.tourconf,
         context_name=opts.context,
     )
@@ -54,28 +51,62 @@ async def node_inspect(
 @node_app.command(name="join")
 async def node_join(
     address: str,
-    seeds: set[str] | None = None,
+    *,
+    seeds: Annotated[set[str] | None, Parameter(consume_multiple=True)] = None,
+    wait: bool = False,
     opts: GlobalOptions | None = None,
 ) -> str:
-    """Trigger node to join a cluster with given seeds or configured seeds."""
+    """Request a join on the target peer.
+
+    :param address: Peer address of the joining node.
+    :param seeds: Seed peer addresses; defaults to the node's configured seeds.
+    :param wait: Follow observed progress until the operation finishes.
+    :param opts: Client configuration and context.
+    """
     opts = opts or GlobalOptions()
-    return await join(
-        address=address,
-        seeds=seeds,
-        tourconf=opts.tourconf,
-        context_name=opts.context,
+    return await _result(
+        node_operation(
+            "join",
+            address,
+            wait=wait,
+            seeds=seeds,
+            tourconf=opts.tourconf,
+            context_name=opts.context,
+        )
     )
 
 
 @node_app.command(name="drain")
 async def node_drain(
     address: str,
+    *,
+    wait: bool = False,
     opts: GlobalOptions | None = None,
 ) -> str:
-    """Request a node drain and return before the handoff completes.
+    """Request a drain on the target peer.
 
     :param address: Peer address of the node to drain.
+    :param wait: Follow observed progress until the operation finishes.
     :param opts: Client configuration and context.
     """
     opts = opts or GlobalOptions()
-    return await drain(address, tourconf=opts.tourconf, context_name=opts.context)
+    return await _result(
+        node_operation(
+            "drain",
+            address,
+            wait=wait,
+            tourconf=opts.tourconf,
+            context_name=opts.context,
+        )
+    )
+
+
+async def _result(updates: AsyncGenerator[OperationOutput]) -> str:
+    async with aclosing(updates):
+        async for update in updates:
+            if update.final:
+                return update.text
+
+            progress_writer.get()(update)
+
+    raise SystemExit("Operation ended without a result.")

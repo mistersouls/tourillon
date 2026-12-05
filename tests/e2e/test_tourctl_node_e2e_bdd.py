@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import re
 import shutil
 import socket
 import subprocess
@@ -19,7 +21,7 @@ import time
 from pathlib import Path
 
 import pytest
-from pytest_bdd import given, scenario, then, when
+from pytest_bdd import given, parsers, scenario, then, when
 
 pytestmark = [pytest.mark.tourillon, pytest.mark.e2e]
 
@@ -53,6 +55,7 @@ def node_command_context(tmp_path: Path) -> dict[str, object]:
         "node_process": None,
         "node_log": None,
         "node_id": None,
+        "client_port": None,
         "peer_port": None,
         "tourconf_path": None,
     }
@@ -72,9 +75,9 @@ def node_command_context(tmp_path: Path) -> dict[str, object]:
 
 
 @scenario(
-    "features/tourillon_tourctl_node.feature", "Display help for tourctl node inspect"
+    "features/tourillon_tourctl_node.feature", "Display help for tourctl node status"
 )
-def test_tourctl_node_inspect_help_e2e() -> None:
+def test_tourctl_node_status_help_e2e() -> None:
     pass
 
 
@@ -87,9 +90,17 @@ def test_tourctl_node_join_help_e2e() -> None:
 
 @scenario(
     "features/tourillon_tourctl_node.feature",
-    "Start a node with tourillon and inspect it with tourctl",
+    "Start a node with tourillon and report its status with tourctl",
 )
-def test_tourillon_start_and_tourctl_node_inspect_success_e2e() -> None:
+def test_tourillon_start_and_tourctl_node_status_success_e2e() -> None:
+    pass
+
+
+@scenario(
+    "features/tourillon_tourctl_node.feature",
+    "A node waiting for a join reports its idle status",
+)
+def test_tourillon_idle_node_reports_status_e2e() -> None:
     pass
 
 
@@ -206,6 +217,7 @@ def given_running_node_target_configs(node_command_context: dict[str, object]) -
 
     node_command_context["node_config_path"] = node_config_path
     node_command_context["node_id"] = node_id
+    node_command_context["client_port"] = client_port
     node_command_context["peer_port"] = peer_port
     node_command_context["tourconf_path"] = tourconf_path
 
@@ -214,25 +226,43 @@ def given_running_node_target_configs(node_command_context: dict[str, object]) -
 def given_running_node_for_node_commands(
     node_command_context: dict[str, object],
 ) -> None:
+    _start_node(node_command_context)
+    # The client listener opens only once the node is READY.
+    _wait_for_port(node_command_context, "client_port")
+
+
+@given("a tourillon node is waiting for a join")
+def given_node_waiting_for_join(node_command_context: dict[str, object]) -> None:
+    _start_node(node_command_context, "--seeds", "127.0.0.1:65535")
+
+
+def _start_node(node_command_context: dict[str, object], *extra: str) -> None:
     tourillon_cli = node_command_context["tourillon_cli"]
     node_config_path = node_command_context["node_config_path"]
-    peer_port = node_command_context["peer_port"]
     assert isinstance(tourillon_cli, str)
     assert isinstance(node_config_path, Path)
-    assert isinstance(peer_port, int)
 
     output_dir = node_command_context["output_dir"]
     assert isinstance(output_dir, Path)
     log = (output_dir / "node.log").open("w", encoding="utf-8")
     node_command_context["node_log"] = log
-    process = subprocess.Popen(
-        [tourillon_cli, "node", "start", str(node_config_path)],
+    node_command_context["node_process"] = subprocess.Popen(
+        [tourillon_cli, "node", "start", str(node_config_path), *extra],
         stdout=log,
         stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
     )
-    node_command_context["node_process"] = process
+    _wait_for_port(node_command_context, "peer_port")
+
+
+def _wait_for_port(node_command_context: dict[str, object], key: str) -> None:
+    process = node_command_context["node_process"]
+    port = node_command_context[key]
+    output_dir = node_command_context["output_dir"]
+    assert isinstance(process, subprocess.Popen)
+    assert isinstance(port, int)
+    assert isinstance(output_dir, Path)
 
     deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
@@ -244,20 +274,20 @@ def given_running_node_for_node_commands(
                 f"tourillon node exited before node commands: {stderr}"
             )
         try:
-            with socket.create_connection(("127.0.0.1", peer_port), timeout=0.5):
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
                 return
         except OSError:
             time.sleep(0.2)
 
-    raise AssertionError("tourillon peer listener did not become ready in time")
+    raise AssertionError(f"tourillon {key} listener did not become ready in time")
 
 
-@when("I request help for the tourctl node inspect command")
-def when_request_node_inspect_help(node_command_context: dict[str, object]) -> None:
+@when("I request help for the tourctl node status command")
+def when_request_node_status_help(node_command_context: dict[str, object]) -> None:
     tourctl_cli = node_command_context["tourctl_cli"]
     assert isinstance(tourctl_cli, str)
     node_command_context["result"] = subprocess.run(
-        [tourctl_cli, "node", "inspect", "--help"],
+        [tourctl_cli, "node", "status", "--help"],
         capture_output=True,
         text=True,
         check=False,
@@ -278,8 +308,8 @@ def when_request_node_join_help(node_command_context: dict[str, object]) -> None
     )
 
 
-@when("I run the tourctl node inspect command against peer endpoint")
-def when_run_node_inspect(node_command_context: dict[str, object]) -> None:
+@when("I run the tourctl node status command against peer endpoint")
+def when_run_node_status(node_command_context: dict[str, object]) -> None:
     tourctl_cli = node_command_context["tourctl_cli"]
     peer_port = node_command_context["peer_port"]
     tourconf_path = node_command_context["tourconf_path"]
@@ -290,13 +320,15 @@ def when_run_node_inspect(node_command_context: dict[str, object]) -> None:
         [
             tourctl_cli,
             "node",
-            "inspect",
+            "status",
             f"127.0.0.1:{peer_port}",
             "--tourconf",
             str(tourconf_path),
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        env={**os.environ, "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1"},
         check=False,
         timeout=COMMAND_TIMEOUT_SECONDS,
     )
@@ -336,30 +368,30 @@ def then_node_command_returns_help(node_command_context: dict[str, object]) -> N
     assert "usage:" in result.stdout.lower()
 
 
-@then("the node inspect command exits with zero code")
-def then_node_inspect_succeeds(node_command_context: dict[str, object]) -> None:
+@then("the node status command exits with zero code")
+def then_node_status_succeeds(node_command_context: dict[str, object]) -> None:
     result = node_command_context["result"]
     assert isinstance(result, subprocess.CompletedProcess)
-    assert result.returncode == 0
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
-@then("the node inspect output includes the running node id")
-def then_node_inspect_output_has_node_id(
-    node_command_context: dict[str, object],
+@then(
+    parsers.parse('the node status output reports the running node in phase "{phase}"')
+)
+def then_node_status_reports_node(
+    node_command_context: dict[str, object], phase: str
 ) -> None:
     result = node_command_context["result"]
     node_id = node_command_context["node_id"]
     assert isinstance(result, subprocess.CompletedProcess)
     assert isinstance(node_id, str)
     output = result.stdout
-    assert f"({node_id})" in output
-    assert "Snapshot at:" in output
-    assert "Status" in output
-    assert "Identity" in output
-    assert "Ring position" in output
-    assert "Cluster membership" in output
-    assert "Gossip health" in output
-    assert "Notes" in output
+    assert output.startswith("Node status · observed at ")
+    assert re.search(rf"^  Node ID +{re.escape(node_id)}$", output, re.MULTILINE)
+    assert re.search(rf"^  Phase +{phase}$", output, re.MULTILINE)
+    for section in ("Identity", "Ring", "Membership · local view"):
+        assert f"\n{section}\n" in output
+    assert "\nReplica anti-entropy\n" in output
 
 
 @then("the node join command rejects the ready node")

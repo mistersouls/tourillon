@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from itertools import groupby
 from typing import Any, Literal
 
+from tourillon.core.ae.goal import Goal
 from tourillon.core.ae.view import ReplicaView
 from tourillon.core.exceptions import (
     BudgetSpentError,
@@ -104,7 +105,6 @@ class SyncProgress:
         return start_key, stop_key
 
 
-Goal = Literal["sweep", "sync_in", "sync_out", "handoff"]
 Direction = Literal["push", "pull", "skip"]
 
 
@@ -119,8 +119,7 @@ class PeerSync:
         progress: SyncProgress,
         stale: asyncio.Event,
         cutoff_ms: int,
-        *,
-        goal: Goal = "sweep",
+        goal: Goal,
     ) -> None:
         self._peer = peer
         self._caller = caller
@@ -282,7 +281,11 @@ class PeerSync:
             self._tally.pulled += sum(
                 d == "applied" for d in await self._store.apply(records)
             )
-            self._tally.pulled_bytes += sum(r.size() for r in records)
+            size = sum(r.size() for r in records)
+            self._tally.pulled_bytes += size
+
+            if self._goal.kind == "sync_in":
+                self._goal.record(size)
 
     async def _push(self, scope: Scope, keys: list[Key]) -> None:
         while keys:
@@ -301,7 +304,11 @@ class PeerSync:
                 raise ValueError("push did not account for every submitted record")
 
             self._tally.pushed += response.applied
-            self._tally.pushed_bytes += sum(r.size() for r in records)
+            size = sum(r.size() for r in records)
+            self._tally.pushed_bytes += size
+
+            if self._goal.kind == "sync_out":
+                self._goal.record(size)
 
     async def _rpc(self, kind: str, payload: DictPayload) -> dict[str, Any]:
         if self._stale.is_set():
@@ -322,10 +329,10 @@ class PeerSync:
             now - then for now, then in zip(self._tally.copied(), before, strict=True)
         )
         logger.log(
-            logging.INFO if self._goal != "sweep" else logging.DEBUG,
+            logging.INFO if self._goal.kind != "sweep" else logging.DEBUG,
             "ae.%s page %d/%d peer=%s pids=%d..%d (%d) diverged=%d "
             "pulled=%d (%s) pushed=%d (%s) in %.2fs",
-            self._goal,
+            self._goal.kind,
             index,
             pages,
             self._peer,

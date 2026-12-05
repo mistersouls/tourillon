@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 
+from tourillon.core.ae.goal import Goal
 from tourillon.core.config import (
     ClientServerConfig,
     NodeConfig,
@@ -42,12 +43,14 @@ from tourillon.core.partition.partitioner import Partitioner
 from tourillon.core.peer.pool import PeerPool
 from tourillon.core.probe.detector import FailureDetectorProvider
 from tourillon.core.services.lifecycle import DRAIN_SEED_LIMIT, NodeLifecycle
+from tourillon.core.services.membership import MembershipOperation
 from tourillon.core.spaces.hashspace import HashSpace
 from tourillon.core.telemetry import build_noop_telemetry
 from tourillon.core.transports.dispatcher import Dispatcher
 from tourlib.adapter import MsgPackSerializer
 from tourlib.constant import NODE_STATE_FILENAME
 from tourlib.exceptions import ValidationError
+from tourlib.models.node import NodeCompleted
 from tourlib.models.ts import HLCTimestamp
 from tourlib.port import Persistence
 
@@ -230,6 +233,34 @@ async def test_load_state_uses_persisted_document(tmp_path: Path) -> None:
     assert state.phase == MemberPhase.READY
     assert state.prev_phase == MemberPhase.JOINING
     assert state.epoch == 4
+
+
+@pytest.mark.tourillon
+async def test_state_reads_the_persisted_document(tmp_path: Path) -> None:
+    lifecycle = _build_lifecycle(
+        config=_build_config(tmp_path, node_id="node-a"),
+        persistence=_DocumentStatePersistence(
+            {"node": {"node_id": "node-a", "phase": "idle", "epoch": 2}}
+        ),
+    )
+
+    state = await lifecycle.state()
+
+    assert (state.node_id, state.phase, state.epoch) == ("node-a", MemberPhase.IDLE, 2)
+
+
+@pytest.mark.tourillon
+async def test_state_does_not_create_a_missing_document(tmp_path: Path) -> None:
+    persistence = _MissingStatePersistence()
+    lifecycle = _build_lifecycle(
+        config=_build_config(tmp_path, node_id="node-a"),
+        persistence=persistence,
+    )
+
+    with pytest.raises(FileNotFoundError):
+        await lifecycle.state()
+
+    assert persistence.writes == []
 
 
 @pytest.mark.tourillon
@@ -714,8 +745,11 @@ async def test_startup_joining_and_ready_override_seeds(
     async def start_peer() -> None:
         calls.append(("peer", ()))
 
-    async def perform_join(join_state: NodeState) -> None:
+    async def perform_join(
+        join_state: NodeState, _operation: MembershipOperation
+    ) -> NodeCompleted:
         calls.append(("join", join_state.seeds))
+        return NodeCompleted(join_state.node_id)
 
     async def start_ready(ready_state: NodeState) -> None:
         calls.append(("ready", ready_state.seeds))
@@ -890,7 +924,7 @@ class _JoinStubs:
     async def stop_ae(self) -> None:
         self.events.append("ae-stop")
 
-    async def sync_in(self) -> None:
+    async def sync(self, _goal: Goal) -> None:
         self.events.append("sync-in")
         if not self.outcomes.pop(0):
             raise RuntimeError("sync failed")
@@ -912,7 +946,7 @@ class _JoinStubs:
         lifecycle._sync_full = self.sync_full  # type: ignore[method-assign]  # noqa: SLF001
         lifecycle._ae_reconciler.start = self.start_ae  # type: ignore[method-assign]  # noqa: SLF001
         lifecycle._ae_reconciler.stop = self.stop_ae  # type: ignore[method-assign]  # noqa: SLF001
-        lifecycle._ae_reconciler.sync_in = self.sync_in  # type: ignore[method-assign]  # noqa: SLF001
+        lifecycle._ae_reconciler.sync = self.sync  # type: ignore[method-assign]  # noqa: SLF001
         lifecycle._transition_to = self.transition_to  # type: ignore[method-assign]  # noqa: SLF001
         lifecycle._start_client = self.start_client  # type: ignore[method-assign]  # noqa: SLF001
 
@@ -938,7 +972,7 @@ async def test_perform_join_moves_to_ready_or_failed_from_ae_sync(
     stubs = _JoinStubs(events, outcomes, synced)
     stubs.apply(lifecycle)
 
-    await lifecycle._perform_join(state)  # noqa: SLF001
+    await lifecycle._perform_join(state, MembershipOperation(state.node_id))
     assert events == [
         "publish:joining",
         "publish:joining",
@@ -949,7 +983,7 @@ async def test_perform_join_moves_to_ready_or_failed_from_ae_sync(
     ]
 
     events.clear()
-    await lifecycle._perform_join(state)  # noqa: SLF001
+    await lifecycle._perform_join(state, MembershipOperation(state.node_id))
     assert events == [
         "publish:joining",
         "publish:joining",
@@ -962,7 +996,7 @@ async def test_perform_join_moves_to_ready_or_failed_from_ae_sync(
 
     events.clear()
     await lifecycle._perform_join(
-        state
+        state, MembershipOperation(state.node_id)
     )  # membership sync failed: no AE sync at all  # noqa: SLF001
     assert events == [
         "publish:joining",
@@ -1003,8 +1037,11 @@ async def test_resuming_drain_starts_ae_only_after_membership_sync(
     async def publish(_state: NodeState) -> None:
         events.append("publish")
 
-    async def drain(_state: NodeState) -> None:
+    async def drain(
+        _state: NodeState, _operation: MembershipOperation
+    ) -> NodeCompleted:
         events.append("drain")
+        return NodeCompleted(_state.node_id)
 
     lifecycle._start_peer = lambda: record("peer")  # type: ignore[method-assign]  # noqa: SLF001
     lifecycle._peer_pool.start = lambda: record("pool")  # type: ignore[method-assign]  # noqa: SLF001

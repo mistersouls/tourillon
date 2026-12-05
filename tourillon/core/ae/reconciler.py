@@ -24,9 +24,9 @@ from datetime import UTC, datetime
 from itertools import groupby
 from typing import Any
 
+from tourillon.core.ae.goal import Goal
 from tourillon.core.ae.obligations import ObligationQueue
 from tourillon.core.ae.sync import (
-    Goal,
     PeerSync,
     SessionLimits,
     SessionTally,
@@ -59,6 +59,7 @@ from tourillon.core.ports import Telemetry
 from tourillon.core.storage.local import LocalStore
 from tourlib import Serializer
 from tourlib.exceptions import ProtocolError
+from tourlib.models.status import Failure, ReplicaStatus
 from tourlib.utils.format import human_bytes
 
 _SESSION_ERRORS = (
@@ -266,6 +267,36 @@ class AeReconciler:
     def queue(self) -> ObligationQueue:
         return self._obligations
 
+    def status(self) -> ReplicaStatus:
+        """Snapshot of the loops, admission and counters since startup."""
+        stats = self._stats
+        queue = self._obligations.to_dict()
+        failure = None
+
+        if stats.last_failure and stats.last_failure_at:
+            failure = Failure(stats.last_failure, stats.last_failure_at)
+
+        return ReplicaStatus(
+            delivery_running=self._loop_running("ae-delivery"),
+            sweep_running=self._loop_running("ae-loop"),
+            view_available=self._tracker.view is not None,
+            admission_open=self._gate.is_set(),
+            sweeps=stats.sweeps,
+            sessions=stats.sessions,
+            diverged=stats.pids_diverged,
+            pulled_versions=stats.pulled,
+            pulled_bytes=stats.bytes_pulled,
+            pushed_versions=stats.pushed + stats.handed_off,
+            pushed_bytes=stats.bytes_pushed,
+            queued=int(queue["queued"]),
+            in_flight=int(queue["inflight"]),
+            backlog_pending=bool(queue["backlog"]),
+            last_failure=failure,
+        )
+
+    def _loop_running(self, name: str) -> bool:
+        return any(t.get_name() == name and not t.done() for t in self._tasks)
+
     async def start(self) -> None:
         if self.running:
             return
@@ -322,9 +353,10 @@ class AeReconciler:
             self._stats.skipped += 1
             return
 
-        sync = self._session(unit.peer, view, stale, self._cutoff_ms())
+        goal = Goal("sweep")
+        sync = self._session(unit.peer, view, stale, self._cutoff_ms(), goal)
         outcome = await self._guard(Work(unit.peer, sync.sync_roots, (unit.pids,)))
-        self._settle("sweep", sync.tally, outcome)
+        self._settle(goal, sync.tally, outcome)
 
     async def sweep(self, view: ReplicaView, stale: asyncio.Event) -> bool:
         units = self.plan(view)
@@ -358,7 +390,23 @@ class AeReconciler:
         self._sweep_done("completed", len(units), before, started)
         return True
 
-    async def sync_in(self) -> None:
+    async def sync(self, goal: Goal) -> None:
+        """
+        Drive a join or drain synchronization until it completes.
+
+        ``goal.kind`` selects the direction: ``sync_in`` copies the partitions
+        this node replicates, ``sync_out`` hands off every local partition.
+        Sweeps and handoffs are scheduled by the reconciler itself and are
+        rejected with :class:`ValueError`.
+        """
+        if goal.kind == "sync_in":
+            await self._sync_in(goal)
+        elif goal.kind == "sync_out":
+            await self._sync_out(goal)
+        else:
+            raise ValueError(f"ae.sync cannot serve a {goal.kind} goal")
+
+    async def _sync_in(self, goal: Goal) -> None:
         started = time.monotonic()
         passes = 0
         copied = (self._stats.pulled, self._stats.bytes_pulled)
@@ -375,7 +423,7 @@ class AeReconciler:
                 await stale.wait()
                 continue
 
-            failed = await self._sync_in_pass(view, stale)
+            failed = await self._sync_in_pass(view, stale, goal)
             self._stats.sync_in_passes += 1
             passes += 1
 
@@ -393,7 +441,7 @@ class AeReconciler:
             _log_incomplete("sync_in", passes, stale, self._retry_delay)
             await self._pause(self._retry_delay, stale)
 
-    async def sync_out(self) -> None:
+    async def _sync_out(self, goal: Goal) -> None:
         started = time.monotonic()
         passes = 0
         copied = (self._stats.handed_off, self._stats.bytes_pushed)
@@ -410,7 +458,7 @@ class AeReconciler:
                 await stale.wait()
                 continue
 
-            done = await self._sync_out_pass(view, stale)
+            done = await self._sync_out_pass(view, stale, goal)
             self._stats.sync_out_passes += 1
             passes += 1
 
@@ -529,8 +577,7 @@ class AeReconciler:
         stale: asyncio.Event,
         cutoff_ms: int,
         phases: frozenset[MemberPhase],
-        *,
-        goal: Goal = "sweep",
+        goal: Goal,
     ) -> Exchange:
         """Run one session per peer over its pids"""
         result = Exchange()
@@ -555,7 +602,7 @@ class AeReconciler:
             logger.info(
                 "ae.%s session %s peer=%s pids=%d diverged=%d "
                 "pulled=%d (%s) pushed=%d (%s) in %.2fs",
-                goal,
+                goal.kind,
                 state,
                 peer,
                 len(pids),
@@ -572,7 +619,9 @@ class AeReconciler:
                 continue
 
             _count_reached(
-                result.reached, pids, sync.recent if goal == "handoff" else set()
+                result.reached,
+                pids,
+                sync.recent if goal.kind == "handoff" else set(),
             )
 
         return result
@@ -641,7 +690,7 @@ class AeReconciler:
             stale,
             self._cutoff_ms(),
             _SESSION_PHASES,
-            goal="handoff",
+            Goal("handoff"),
         )
 
         for pid, mark in marks.items():
@@ -790,7 +839,7 @@ class AeReconciler:
         view: ReplicaView,
         stale: asyncio.Event,
         cutoff_ms: int,
-        goal: Goal = "sweep",
+        goal: Goal,
     ) -> PeerSync:
         self._stats.sessions += 1
 
@@ -819,10 +868,10 @@ class AeReconciler:
         tally: SessionTally,
         outcome: str,
     ) -> bool:
-        self._stats.merge(tally, handoff=goal == "handoff")
+        self._stats.merge(tally, handoff=goal.kind == "handoff")
         self._telemetry.ae_sessions_total.add(
             1,
-            attributes={"outcome": outcome, "goal": goal},
+            attributes={"outcome": outcome, "goal": goal.kind},
         )
 
         for direction, versions, size in (
@@ -836,19 +885,28 @@ class AeReconciler:
 
         return outcome == "ok"
 
-    async def _sync_in_pass(self, view: ReplicaView, stale: asyncio.Event) -> bool:
+    async def _sync_in_pass(
+        self,
+        view: ReplicaView,
+        stale: asyncio.Event,
+        goal: Goal,
+    ) -> bool:
         primaries = await self._sources(view)
         cutoff_ms = self._now_ms()
-        goal = "sync_in"
         result = await self._exchange(
-            primaries, view, stale, cutoff_ms, _SOURCE_PHASES, goal=goal
+            primaries,
+            view,
+            stale,
+            cutoff_ms,
+            _SOURCE_PHASES,
+            goal,
         )
         required = sum(len(pids) for pids in primaries.values())
         reached = len(result.reached)
 
         logger.debug(
             "ae.%s pass sources=%d pids=%d failed=%d",
-            goal,
+            goal.kind,
             len(primaries),
             required,
             len(result.failed),
@@ -856,7 +914,12 @@ class AeReconciler:
 
         return reached < required
 
-    async def _sync_out_pass(self, view: ReplicaView, stale: asyncio.Event) -> bool:
+    async def _sync_out_pass(
+        self,
+        view: ReplicaView,
+        stale: asyncio.Event,
+        goal: Goal,
+    ) -> bool:
         cutoff_ms = self._now_ms()
         complete = True
         after: int | None = None
@@ -873,7 +936,7 @@ class AeReconciler:
                 stale,
                 cutoff_ms,
                 _SESSION_PHASES,
-                goal="sync_out",
+                goal,
             )
             complete = complete and _handed_all(view, pids, result)
 

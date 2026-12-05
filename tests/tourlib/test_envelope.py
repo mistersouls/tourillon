@@ -119,7 +119,7 @@ def test_from_bytes_rejects_too_short_frame() -> None:
 
 
 def test_from_bytes_rejects_invalid_mode() -> None:
-    envelope = make_envelope(schema_id=10, kind="node.inspect", payload=b"payload")
+    envelope = make_envelope(schema_id=10, kind="node.status", payload=b"payload")
     frame = bytearray(envelope.to_bytes())
     frame[3] = 2
 

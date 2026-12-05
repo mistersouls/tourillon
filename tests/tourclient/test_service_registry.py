@@ -23,9 +23,9 @@ def test_service_registry_contains_probe() -> None:
     assert "probe" in SERVICE_REGISTRY
 
 
-def test_service_registry_contains_inspect() -> None:
-    """Inspect service must be registered."""
-    assert "inspect" in SERVICE_REGISTRY
+def test_service_registry_contains_status() -> None:
+    """Status service must be registered."""
+    assert "status" in SERVICE_REGISTRY
 
 
 def test_service_registry_contains_kv() -> None:
@@ -84,7 +84,7 @@ def test_service_registry_keys() -> None:
     """ServiceRegistry.keys() should return registered service names."""
     keys = list(SERVICE_REGISTRY.keys())
     assert "probe" in keys
-    assert "inspect" in keys
+    assert "status" in keys
     assert "kv" in keys
 
 
@@ -113,19 +113,19 @@ def test_validate_service_endpoint_allows_probe_on_peer() -> None:
     validate_service_endpoint("probe", "peer")
 
 
-def test_validate_service_endpoint_allows_inspect_on_peer() -> None:
-    """Inspect service should be available on peer endpoint."""
+def test_validate_service_endpoint_allows_status_on_peer() -> None:
+    """Status service should be available on peer endpoint."""
     from tourclient.core.services.registry import validate_service_endpoint
 
-    validate_service_endpoint("inspect", "peer")
+    validate_service_endpoint("status", "peer")
 
 
-def test_validate_service_endpoint_rejects_inspect_on_client() -> None:
-    """Inspect service should not be available on client endpoint."""
+def test_validate_service_endpoint_rejects_status_on_client() -> None:
+    """Status service should not be available on client endpoint."""
     from tourclient.core.services.registry import validate_service_endpoint
 
     with pytest.raises(ValueError, match="not available on endpoint 'client'"):
-        validate_service_endpoint("inspect", "client")
+        validate_service_endpoint("status", "client")
 
 
 def test_validate_service_endpoint_rejects_unknown_service() -> None:

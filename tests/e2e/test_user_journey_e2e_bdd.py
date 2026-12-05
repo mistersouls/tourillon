@@ -108,9 +108,7 @@ def references(journey: Journey) -> None:
         key, value = f"reference-{index}", f"before-join-{index}"
         journey.put(journey.nodes["A"], key, value)
         journey.references[key] = value
-    journey.observations["initial-ring"] = journey.inspect(journey.nodes["A"])[
-        "ring_position"
-    ]
+    journey.observations["initial-ring"] = journey.status(journey.nodes["A"])["ring"]
 
 
 @when("I configure and start node B and request that it join node A")
@@ -121,24 +119,22 @@ def join(journey: Journey) -> None:
     wait_for(lambda: journey.probe(b, "peer"), "B peer endpoint", timeout=30)
     result = journey.ctl_result(b, "node", "join", b.peer, "--seeds", a.peer)
     assert result.returncode == 0, result.stdout + result.stderr
+    assert "Join requested" in result.stdout and "pending" in result.stdout
+    assert f"tourctl node status {b.peer}" in result.stdout
 
 
 def membership_snapshot(journey: Journey) -> tuple:
-    infos = [journey.inspect(node) for node in journey.nodes.values()]
-    memberships = []
-    for info in infos:
-        members = info["members"]
-        assert {member["node_id"] for member in members} == {"A", "B"}
-        assert {member["phase"] for member in members} == {"READY"}
-        memberships.append(
-            tuple(sorted((m["node_id"], m["phase"], m["epoch"]) for m in members))
-        )
-    assert memberships[0] == memberships[1]
-    assert (
-        sum(info["ring_position"]["owned_partitions"] for info in infos)
-        == infos[0]["ring_position"]["total_partitions"]
+    reports = [journey.status(node) for node in journey.nodes.values()]
+    for report in reports:
+        ring = report["ring"]
+        assert report["phase"] == "READY"
+        assert report["gossip"]["members"] == len(journey.nodes)
+        # The replication factor exceeds the node count: each node holds the grid.
+        assert ring["replicated_partitions"] == ring["total_partitions"]
+    return tuple(
+        (report["node_id"], report["epoch"], report["ring"]["vnode_ranges"])
+        for report in reports
     )
-    return memberships[0]
 
 
 @then("both nodes converge to the same stable ready membership")
@@ -169,28 +165,18 @@ def partition_id(key: str, shift: int) -> int:
     return token >> (128 - shift)
 
 
-def owns_partition(ring: dict, pid: int) -> bool:
-    for vnode in ring["vnode_ranges"]:
-        arc = vnode["arc"]
-        if arc is None:
-            continue
-        start, end = arc
-        if start == end or (start < pid <= end):
-            return True
-        if start > end and (pid > start or pid <= end):
-            return True
-    return False
+def replicates(ring: dict, pid: int) -> bool:
+    return any(first <= pid <= last for first, last in ring["pid_ranges"])
 
 
 @then("pre-join data including transferred partitions is readable through both nodes")
 def transferred(journey: Journey) -> None:
-    ring = journey.inspect(journey.nodes["B"])["ring_position"]
+    ring = journey.status(journey.nodes["B"])["ring"]
     initial = journey.observations["initial-ring"]
-    assert initial["owned_partitions"] == initial["total_partitions"]
+    assert initial["replicated_partitions"] == initial["total_partitions"]
+    shift = ring["total_partitions"].bit_length() - 1
     moved = [
-        key
-        for key in journey.references
-        if owns_partition(ring, partition_id(key, ring["partition_shift"]))
+        key for key in journey.references if replicates(ring, partition_id(key, shift))
     ]
     assert (
         moved
@@ -283,7 +269,7 @@ def persisted_values(journey: Journey) -> None:
     journey.put(a, "deleted", "must not return")
     journey.kv(a, "delete", "deleted")
     journey.check(a, "deleted", None)
-    journey.observations["identity"] = journey.inspect(a)
+    journey.observations["identity"] = journey.status(a)
 
 
 def configure_immediate_handoff(path: Path) -> None:
@@ -303,8 +289,19 @@ def ready_nodes_for_drain(journey: Journey) -> None:
     configure_immediate_handoff(b.config)
     journey.start(b)
     wait_for(lambda: journey.probe(b, "peer"), "B peer endpoint", timeout=30)
-    result = journey.ctl_result(b, "node", "join", b.peer, "--seeds", a.peer)
+    result = journey.ctl_result(
+        b, "node", "join", b.peer, "--seeds", a.peer, "--wait", limit=120
+    )
     assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines() == [
+        f"Join requested · {b.peer}",
+        "  Phase          JOINING",
+        "  Membership     bootstrap completed",
+        "  Replica AE     sync-in in progress",
+        "  Replica AE     sync-in completed · 0B received",
+        "  Phase          READY",
+        "Join completed · B",
+    ]
     converged(journey)
 
 
@@ -313,19 +310,33 @@ def value_before_drain(journey: Journey) -> None:
     journey.put(journey.nodes["B"], "drain-key", "survives")
 
 
-@when("I request the drain of that node")
+@when("I request the drain of that node and follow it until completion")
 def request_drain(journey: Journey) -> None:
     b = journey.nodes["B"]
-    result = journey.ctl_result(b, "node", "drain", b.peer)
+    result = journey.ctl_result(b, "node", "drain", b.peer, "--wait", limit=120)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "Drain operation requested" in result.stdout
+    lines = result.stdout.splitlines()
+    assert lines[:3] == [
+        f"Drain requested · {b.peer}",
+        "  Phase          DRAINING",
+        "  Replica AE     sync-out in progress",
+    ]
+    assert re.fullmatch(
+        r"  Replica AE     sync-out completed · "
+        r"\d+(?:\.\d+)?(?:B|KiB|MiB|GiB|TiB|PiB) sent",
+        lines[3],
+    )
+    assert lines[4:] == [
+        "  Phase          IDLE",
+        "Drain completed · B",
+    ]
 
 
 @then("the drained node becomes idle and the other node retains the value")
 def drain_complete(journey: Journey) -> None:
     a, b = journey.nodes["A"], journey.nodes["B"]
     wait_for(
-        lambda: journey.inspect(b)["self_member"]["phase"] == "IDLE",
+        lambda: journey.status(b)["phase"] == "IDLE",
         "B drain reaches IDLE",
         timeout=120,
     )
@@ -336,7 +347,7 @@ def drain_complete(journey: Journey) -> None:
 @when("I request the only node to drain")
 def request_single_node_drain(journey: Journey) -> None:
     node = journey.nodes["A"]
-    result = journey.ctl_result(node, "node", "drain", node.peer)
+    result = journey.ctl_result(node, "node", "drain", node.peer, "--wait")
     assert result.returncode != 0
     assert "Cannot drain without another node" in result.stderr
 
@@ -358,10 +369,10 @@ def restart(journey: Journey) -> None:
 @then("the node retains its identity, ring tokens, surviving value and deletion")
 def retained(journey: Journey) -> None:
     a = journey.nodes["A"]
-    before, after = journey.observations["identity"], journey.inspect(a)
+    before, after = journey.observations["identity"], journey.status(a)
     assert after["node_id"] == before["node_id"] == "A"
-    assert after["ring_position"] == before["ring_position"]
-    assert after["self_member"]["phase"] == "READY"
+    assert (after["phase"], after["epoch"]) == ("READY", before["epoch"])
+    assert after["ring"] == before["ring"]
     journey.check(a, "survivor", "durable")
     journey.check(a, "deleted", None)
 

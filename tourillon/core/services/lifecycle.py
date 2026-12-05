@@ -14,12 +14,9 @@
 
 import asyncio
 import contextlib
-import contextvars
 import ssl
-from collections.abc import Coroutine
 from itertools import chain
 from pathlib import Path
-from typing import Any
 
 from tourillon.core.ae.reconciler import AeReconciler
 from tourillon.core.config import TourillonConfig
@@ -33,18 +30,23 @@ from tourillon.core.gossip.bootstrapper import GossipBootstrapper
 from tourillon.core.gossip.gossiper import Gossiper, GossipStats
 from tourillon.core.gossip.registry import MemberRegistry
 from tourillon.core.gossip.topology import RING_PHASES, TopologyManager
-from tourillon.core.log import logger
+from tourillon.core.log import describe, logger
 from tourillon.core.models.member import Member, MemberPhase
 from tourillon.core.models.state import NodeState
 from tourillon.core.partition.partitioner import Partitioner
 from tourillon.core.peer.pool import PeerPool
 from tourillon.core.ports import Telemetry
+from tourillon.core.services.membership import (
+    MembershipOperation,
+    Outcome,
+)
 from tourillon.core.storage.local import LocalStore
 from tourillon.core.transports.dispatcher import Dispatcher
 from tourillon.core.transports.server import EnvelopeServer
 from tourlib import Serializer, ValidationError
 from tourlib.constant import NODE_STATE_FILENAME
 from tourlib.helpers import parse_bind
+from tourlib.models.node import NodeCompleted, NodeFailed, NodeStage
 from tourlib.port import Persistence
 
 DRAIN_SEED_LIMIT = 3
@@ -111,9 +113,11 @@ class NodeLifecycle:
         )
 
         self._state_file = Path(self._config.storage.data_dir) / NODE_STATE_FILENAME
-        self._join_task: asyncio.Task[None] | None = None
-        self._drain_task: asyncio.Task[None] | None = None
-        self._membership_lock = asyncio.Lock()
+        self._join_task: asyncio.Task[Outcome] | None = None
+        self._drain_task: asyncio.Task[Outcome] | None = None
+        self._resume_lock = asyncio.Lock()
+        self._admission_lock = asyncio.Lock()
+        self._stopping = False
         self._peer_started = False
         self._client_started = False
 
@@ -121,11 +125,17 @@ class NodeLifecycle:
     def ae_reconciler(self) -> AeReconciler:
         return self._ae_reconciler
 
+    @property
+    def gossiper(self) -> Gossiper:
+        return self._gossiper
+
     def relay_gossip(self, members: list[Member], hop_limit: int, sender: str) -> None:
         self._gossiper.relay(members, hop_limit, sender)
 
     async def start(self, seeds: list[str] | None = None) -> None:
         logger.info("Starting node lifecycle for '%s'", self._config.node.id)
+        self._stopping = False
+
         if seeds:
             logger.debug("Lifecycle received seed overrides: %s", seeds)
         state = await self._load_or_create_state()
@@ -148,6 +158,12 @@ class NodeLifecycle:
 
     async def stop(self) -> None:
         logger.info("Stopping node lifecycle for '%s'", self._config.node.id)
+
+        # Fence short admissions, not watchers or startup's long-running AE.
+        # No new task may appear after we take stock of the ones to cancel.
+        async with self._admission_lock:
+            self._stopping = True
+
         await self._stop_client()
 
         if self.is_draining():
@@ -173,11 +189,21 @@ class NodeLifecycle:
     def is_draining(self) -> bool:
         return self._drain_task is not None and not self._drain_task.done()
 
-    async def join(self, seeds: list[str] | None = None) -> None:
-        async with self._membership_lock:
+    async def state(self) -> NodeState:
+        """Return the persisted state: the authority on this node's own phase."""
+        return await self._load_state()
+
+    async def join(self, seeds: list[str] | None = None) -> MembershipOperation:
+        async with self._resume_lock, self._admission_lock:
+            if self._stopping:
+                raise JoinError("Cannot join: node is shutting down.")
+
             if self.is_joining():
                 logger.warning("Join operation already in progress")
                 raise JoinError("Join operation already in progress.")
+
+            if self.is_draining():
+                raise JoinError("Cannot join while a drain operation is in progress.")
 
             state = await self._load_state()
             if state.phase not in (MemberPhase.IDLE, MemberPhase.FAILED):
@@ -204,13 +230,20 @@ class NodeLifecycle:
             )
             self._log_tokens(joining_state)
             logger.info("Triggering join operation for node '%s'", self._config.node.id)
-            self._join_task = asyncio.create_task(
-                self._perform_join(joining_state), name="node-join"
+            operation = MembershipOperation(joining_state.node_id)
+            self._join_task = operation.start(
+                self._perform_join(joining_state, operation),
+                name="node-join",
             )
 
-    async def drain(self) -> None:
-        """Acknowledge an explicit drain request; completion is announced as IDLE."""
-        async with self._membership_lock:
+            return operation
+
+    async def drain(self) -> MembershipOperation:
+        """Admit a drain and return its independent event reader."""
+        async with self._resume_lock, self._admission_lock:
+            if self._stopping:
+                raise DrainError("Cannot drain: node is shutting down.")
+
             if self.is_joining():
                 raise DrainError("Cannot drain while a join operation is in progress.")
 
@@ -237,9 +270,13 @@ class NodeLifecycle:
                 "Drain requested for node '%s'; writes are refused from now on",
                 state.node_id,
             )
-            self._drain_task = _background_task(
-                self._perform_drain(state), name="node-drain"
+            operation = MembershipOperation(state.node_id)
+            self._drain_task = operation.start(
+                self._perform_drain(state, operation),
+                name="node-drain",
             )
+
+            return operation
 
     def _generate_tokens(self) -> tuple[str, ...]:
         count = self._config.node.size.to_value()
@@ -297,62 +334,83 @@ class NodeLifecycle:
         for idx, token in enumerate(state.tokens):
             logger.info("  %.18s (%s)", token, idx + 1)
 
-    async def _perform_join(self, state: NodeState) -> None:
+    async def _perform_join(
+        self,
+        state: NodeState,
+        operation: MembershipOperation,
+    ) -> Outcome:
         assert state.phase == MemberPhase.JOINING
+        operation.report(NodeStage.JOINING)
 
         await self._peer_pool.start()
         await self._gossiper.start()
         await self._publish_state(state)
 
         if not await self._sync_full(state):
-            failed = await self._transition_to(state, MemberPhase.FAILED)
-            await self._publish_state(failed)
-            logger.error(
-                "gossip.bootstrap failed node=%s transitioned to phase=%s",
-                failed.node_id,
-                failed.phase.value,
+            return await self._fail_join(
+                state, operation, "Membership bootstrap failed."
             )
-            await self._ae_reconciler.stop()
-            await self._gossiper.stop()
-            return
 
+        operation.report(NodeStage.BOOTSTRAPPED)
         await self._publish_state(state)
         await self._ae_reconciler.start()
 
+        operation.report(NodeStage.SYNC_IN)
+        assert operation.goal is not None
+
         try:
-            await self._ae_reconciler.sync_in()
-            synced = True
+            await self._ae_reconciler.sync(operation.goal)
         except Exception as exc:
             logger.exception("ae.sync_in failed: %s", exc)
-            synced = False
+            return await self._fail_join(
+                state, operation, f"Replica AE sync-in failed: {describe(exc)}"
+            )
 
-        if not synced:
-            failed = await self._transition_to(state, MemberPhase.FAILED)
-            await self._publish_state(failed)
-            await self._ae_reconciler.stop()
-            await self._gossiper.stop()
-            return
-
+        operation.report(NodeStage.SYNCED_IN)
         logger.info("ae.sync_in reached for node=%s", state.node_id)
         ready = await self._transition_to(state, MemberPhase.READY)
         await self._start_client()
         await self._publish_state(ready)
+        operation.report(NodeStage.READY)
 
-    async def _perform_drain(self, state: NodeState) -> None:
+        return NodeCompleted(ready.node_id)
+
+    async def _fail_join(
+        self, state: NodeState, operation: MembershipOperation, message: str
+    ) -> NodeFailed:
+        failed = await self._transition_to(state, MemberPhase.FAILED)
+        await self._publish_state(failed)
+        operation.report(NodeStage.FAILED)
+        logger.error("Join failed for node=%s: %s", state.node_id, message)
+        await self._ae_reconciler.stop()
+        await self._gossiper.stop()
+
+        return NodeFailed(message)
+
+    async def _perform_drain(
+        self,
+        state: NodeState,
+        operation: MembershipOperation,
+    ) -> Outcome:
         assert state.phase == MemberPhase.DRAINING
+        operation.report(NodeStage.DRAINING)
 
         try:
-            await self._ae_reconciler.sync_out()
+            operation.report(NodeStage.SYNC_OUT)
+            assert operation.goal is not None
+            await self._ae_reconciler.sync(operation.goal)
+            operation.report(NodeStage.SYNCED_OUT)
             await self._stop_client()
-            idle = await self._transition_to(state, MemberPhase.IDLE)
-            await self._publish_state(idle)
+            state = await self._transition_to(state, MemberPhase.IDLE)
+            await self._publish_state(state)
+            operation.report(NodeStage.IDLE)
             await self._ae_reconciler.stop()
         except Exception as exc:
-            logger.exception(
-                "Drain failed for node=%s; node remains DRAINING. Reason: %s",
-                state.node_id,
-                exc,
-            )
+            message = f"Drain failed in phase {state.phase.name}: {describe(exc)}"
+            logger.exception("node=%s: %s", state.node_id, message)
+            return NodeFailed(message)
+
+        return NodeCompleted(state.node_id)
 
     async def _publish_state(self, state: NodeState) -> Member:
         member = Member(
@@ -407,8 +465,12 @@ class NodeLifecycle:
                 node["seeds"] = seeds
                 state = NodeState.from_document(document)
 
-        async with self._membership_lock:
-            await self._perform_join(state)
+        async with self._resume_lock:
+            operation = MembershipOperation(state.node_id)
+            self._join_task = operation.start(
+                self._perform_join(state, operation), name="node-join"
+            )
+            await self._join_task
 
     async def _startup_ready(
         self, state: NodeState, seeds: list[str] | None = None
@@ -439,8 +501,12 @@ class NodeLifecycle:
         await self._start_client()
         await self._ae_reconciler.start()
 
-        async with self._membership_lock:
-            await self._perform_drain(state)
+        async with self._resume_lock:
+            operation = MembershipOperation(state.node_id)
+            self._drain_task = operation.start(
+                self._perform_drain(state, operation), name="node-drain"
+            )
+            await self._drain_task
 
     async def _startup_failed(self) -> None:
         await self._start_peer()
@@ -555,15 +621,3 @@ class NodeLifecycle:
                 self._state_file,
             )
             return NodeState.from_document(document)
-
-
-def _background_task(
-    coro: Coroutine[Any, Any, None], *, name: str
-) -> asyncio.Task[None]:
-    """Run a membership operation outside the request that triggered it.
-
-    A join or drain starts long-lived loops (gossip, anti-entropy, listeners)
-    that would otherwise inherit the request's context, trace span included,
-    and keep that trace growing for the life of the node.
-    """
-    return asyncio.create_task(coro, name=name, context=contextvars.Context())

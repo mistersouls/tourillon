@@ -12,9 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import re
 import shlex
-from collections.abc import Iterator, Sequence
+import signal
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import contextmanager
+from inspect import BoundArguments
+from types import FrameType
 
 from cyclopts import App
 from cyclopts.exceptions import CycloptsError
@@ -31,9 +36,12 @@ from prompt_toolkit.patch_stdout import patch_stdout
 
 from tourclient import TourClient, client
 from tourctl.bootstrap.console_output import ConsoleOutput
+from tourctl.bootstrap.terminal import progress_writer
 from tourctl.core.interactive import InteractiveClientSession
+from tourctl.core.peer import peer_session
 
-_INTERACTIVE_COMMANDS = ("put", "get", "delete", "repair")
+_INTERACTIVE_COMMANDS = ("put", "get", "delete", "repair", "node")
+_NODE_COMMANDS = ("join", "drain", "status")
 _COMMANDS_WITH_ARGUMENTS = (*(f"/{name}" for name in _INTERACTIVE_COMMANDS), "/help")
 _PROMPT_COMMANDS = (*_COMMANDS_WITH_ARGUMENTS, "/exit", "/quit")
 
@@ -56,13 +64,46 @@ async def run_interactive(
         shell = InteractiveClientSession(tour, output.notice)
         prompt = _create_prompt_session()
 
-        with patch_stdout():
-            await shell.start()
+        async with peer_session(tourconf, shell.context_name):
+            with patch_stdout():
+                await shell.start()
 
-            try:
-                await _prompt_loop(app, shell, prompt, output)
-            finally:
-                await shell.stop()
+                try:
+                    await _prompt_loop(app, shell, prompt, output)
+                finally:
+                    await shell.stop()
+
+
+@contextmanager
+def _peer_command_output(output: ConsoleOutput) -> Iterator[None]:
+    # asyncio.Runner's default SIGINT handler cancels the main task only once.
+    # Scope each Ctrl+C to the current command, including on Windows.
+    task = asyncio.current_task()
+    loop = asyncio.get_running_loop()
+    assert task is not None
+    interrupted = False
+    active = True
+
+    def cancel() -> None:
+        nonlocal interrupted
+        if active and not interrupted:
+            interrupted = True
+            task.cancel()
+
+    def interrupt(_signum: int, _frame: FrameType | None) -> None:
+        loop.call_soon_threadsafe(cancel)
+
+    previous = signal.signal(signal.SIGINT, interrupt)
+    token = progress_writer.set(output.progress)
+
+    try:
+        yield
+    finally:
+        active = False
+        signal.signal(signal.SIGINT, previous)
+        progress_writer.reset(token)
+        if interrupted:
+            task.uncancel()
 
 
 def _create_prompt_session(
@@ -103,17 +144,24 @@ class _InteractiveCompleter(Completer):
             return
 
         line = document.text_before_cursor.lstrip()
-        topic = re.fullmatch(r"/help\s+(\S*)", line)
-        prefix, candidates = (
-            (topic[1], _INTERACTIVE_COMMANDS) if topic else (line, _PROMPT_COMMANDS)
-        )
+        prefix, candidates, with_args = _completion_context(line)
 
         for candidate in candidates:
             if candidate.startswith(prefix):
-                space = (
-                    " " if not after and candidate in _COMMANDS_WITH_ARGUMENTS else ""
-                )
+                space = " " if not after and candidate in with_args else ""
                 yield Completion(candidate[len(prefix) :] + space, display=candidate)
+
+
+def _completion_context(line: str) -> tuple[str, Sequence[str], Sequence[str]]:
+    nested = re.fullmatch(r"/(help\s+)?node\s+(\S*)", line)
+    if nested:
+        return nested[2], _NODE_COMMANDS, () if nested[1] else _NODE_COMMANDS
+
+    topic = re.fullmatch(r"/help\s+(\S*)", line)
+    if topic:
+        return topic[1], _INTERACTIVE_COMMANDS, ("node",)
+
+    return line, _PROMPT_COMMANDS, _COMMANDS_WITH_ARGUMENTS
 
 
 async def _prompt_loop(
@@ -191,14 +239,22 @@ async def _show_help(
 ) -> bool:
     if not arguments:
         output.message(
-            "Interactive commands: /put, /get, /delete, /repair, /help, /exit"
+            "Interactive commands: /put, /get, /delete, /repair, /node, /help, /exit"
         )
         return True
-    if len(arguments) != 1 or arguments[0] not in _INTERACTIVE_COMMANDS:
-        output.error("Help is available for /put, /get, /delete, and /repair.")
+    root, *subcommand = arguments
+    if root not in _INTERACTIVE_COMMANDS or (
+        subcommand
+        and (
+            root != "node"
+            or len(subcommand) != 1
+            or subcommand[0] not in _NODE_COMMANDS
+        )
+    ):
+        output.error("Unknown help topic. Use /help to list commands.")
         return True
 
-    await _run_command(app, shell, arguments[0], [arguments[0], "--help"], output)
+    await _run_command(app, shell, root, [*arguments, "--help"], output)
     return True
 
 
@@ -210,6 +266,23 @@ def _has_context_option(arguments: Sequence[str]) -> bool:
     )
 
 
+def _help_path(name: str, tokens: list[str]) -> str:
+    if name == "node" and len(tokens) > 1 and tokens[1] in _NODE_COMMANDS:
+        return f"node {tokens[1]}"
+    return name
+
+
+async def _run_peer_command(
+    command: Callable[..., Awaitable[str]], bound: BoundArguments, output: ConsoleOutput
+) -> str | None:
+    try:
+        with _peer_command_output(output):
+            return await command(*bound.args, **bound.kwargs)
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        output.error("Interrupted.")
+        return None
+
+
 async def _run_command(
     app: App,
     shell: InteractiveClientSession,
@@ -218,6 +291,9 @@ async def _run_command(
     output: ConsoleOutput,
 ) -> None:
     try:
+        if command_name == "node" and len(tokens) == 1:
+            tokens = [*tokens, "--help"]
+
         command, bound, _ = app.parse_args(
             tokens,
             exit_on_error=False,
@@ -226,10 +302,13 @@ async def _run_command(
         )
 
         if getattr(command, "__name__", "") == "help_print":
-            output.help(app, command_name)
+            output.help(app, _help_path(command_name, tokens))
             return
 
-        result = await shell.execute(command, bound, command_name)
+        if command_name == "node":
+            result = await _run_peer_command(command, bound, output)
+        else:
+            result = await shell.execute(command, bound, command_name)
 
         if result is not None:
             output.result(result)

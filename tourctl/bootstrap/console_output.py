@@ -19,8 +19,14 @@ from prompt_toolkit import print_formatted_text
 from prompt_toolkit.formatted_text import FormattedText, fragment_list_to_text
 from rich.console import Console
 
-from tourctl.bootstrap.terminal import heading_parts, report_parts, supports_style
+from tourctl.bootstrap.terminal import (
+    heading_parts,
+    progress_parts,
+    report_parts,
+    supports_style,
+)
 from tourctl.core.interactive import SessionNotice
+from tourctl.core.node_operation import OperationOutput
 from tourctl.core.render import JsonDocument
 
 _IDENTITY = "bold ansicyan"
@@ -34,6 +40,7 @@ class ConsoleOutput:
         self._stream = sys.stdout
         self._styled = supports_style(self._stream)
         self.needs_separator = False
+        self._transfer_line_active = False
 
     def prompt(self, context: str) -> str | FormattedText:
         if not self._styled:
@@ -44,6 +51,8 @@ class ConsoleOutput:
         )
 
     def _block(self, text: FormattedText) -> None:
+        self._finish_transfer_line()
+
         if self.needs_separator:
             text.insert(0, ("", "\n"))
 
@@ -71,7 +80,37 @@ class ConsoleOutput:
         self._block(FormattedText(heading_parts(text, style)))
 
     def error(self, text: str) -> None:
-        self.message(text, style=_ERROR)
+        self.message(
+            text, style=_WARNING if text.startswith("Result unknown:") else _ERROR
+        )
+
+    def progress(self, update: OperationOutput) -> None:
+        line, transfer = update.text, update.live
+
+        if self._transfer_line_active and not transfer:
+            self._finish_transfer_line()
+
+        parts = FormattedText(progress_parts(line))
+
+        if not line.startswith("  ") and self.needs_separator:
+            parts.insert(0, ("", "\n"))
+
+        if self._styled and transfer:
+            sys.stdout.write("\r")
+            sys.stdout.flush()
+            print_formatted_text(parts, end="")
+        elif self._styled:
+            print_formatted_text(parts)
+        else:
+            print(fragment_list_to_text(parts), flush=True)
+
+        self._transfer_line_active = self._styled and transfer
+        self.needs_separator = True
+
+    def _finish_transfer_line(self) -> None:
+        if self._transfer_line_active:
+            print_formatted_text(FormattedText(), end="\n")
+            self._transfer_line_active = False
 
     def result(self, text: str) -> None:
         if isinstance(text, JsonDocument):
@@ -91,6 +130,6 @@ class ConsoleOutput:
         if self.needs_separator:
             console.print()
 
-        app.help_print([command_name], console=console)
+        app.help_print(command_name.split(), console=console)
         console.print()
         self.needs_separator = False

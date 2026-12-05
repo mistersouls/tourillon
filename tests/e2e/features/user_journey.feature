@@ -35,7 +35,7 @@ Feature: Operate a real Tourillon database through its command-line tools
   Scenario: Drain a node after joining a cluster
     Given two ready nodes configured for immediate handoff
     And a value written through the node to drain
-    When I request the drain of that node
+    When I request the drain of that node and follow it until completion
     Then the drained node becomes idle and the other node retains the value
 
   Scenario: Reject draining the only node

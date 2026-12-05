@@ -12,31 +12,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import AsyncIterator
-
 import pytest
 
 import tourillon.bootstrap.handlers.node as node_handler
 import tourillon.bootstrap.handlers.probe as probe_handler
+from tests.helpers.status import make_node_status
 from tourillon.core.exceptions import DrainError, JoinError
 from tourlib.adapter import MsgPackSerializer
 from tourlib.envelope import Envelope, build_envelope
-from tourlib.models.inspect import NodeInspectRequest
+from tourlib.models.status import StatusRequest
 
 
 class _ManagerStub:
     def __init__(self) -> None:
         self.serializer = MsgPackSerializer()
         self.node_id = "node-local"
-        self.inspect_requests: list[NodeInspectRequest] = []
         self.join_calls: list[list[str]] = []
         self.drain_calls = 0
 
-    async def inspect(
-        self, request: NodeInspectRequest
-    ) -> AsyncIterator[dict[str, object]]:
-        self.inspect_requests.append(request)
-        yield {"chunk_index": 0, "node_id": "node-local"}
+    async def status(self):
+        return make_node_status(node_id=self.node_id)
 
     async def join(self, seeds: list[str]) -> None:
         self.join_calls.append(seeds)
@@ -47,23 +42,42 @@ class _ManagerStub:
 
 @pytest.mark.tourillon
 @pytest.mark.asyncio
-async def test_node_handler_inspect_decodes_request_and_streams_infos(
+async def test_node_handler_status_returns_local_status(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manager = _ManagerStub()
     monkeypatch.setattr(node_handler, "get_manager", lambda: manager)
 
     request = build_envelope(
-        kind="node.inspect",
-        payload=manager.serializer.encode({"limit": 1}),
+        kind="node.status",
+        payload=manager.serializer.encode(StatusRequest().to_dict()),
         schema_id=manager.serializer.schema_id,
     )
 
-    responses = [item async for item in node_handler.inspect(request)]
+    responses = [item async for item in node_handler.status(request)]
 
     assert len(responses) == 1
-    assert responses[0].kind == "node.info"
-    assert manager.inspect_requests[0].limit == 1
+    assert responses[0].kind == "node.status.accept"
+    assert manager.serializer.decode(responses[0].payload)["node_id"] == "node-local"
+
+
+@pytest.mark.tourillon
+@pytest.mark.asyncio
+async def test_node_handler_status_rejects_invalid_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _ManagerStub()
+    monkeypatch.setattr(node_handler, "get_manager", lambda: manager)
+    request = build_envelope(
+        kind="node.status",
+        payload=manager.serializer.encode({"unexpected": True}),
+        schema_id=manager.serializer.schema_id,
+    )
+
+    responses = [item async for item in node_handler.status(request)]
+
+    assert len(responses) == 1
+    assert responses[0].kind == "node.status.reject"
 
 
 @pytest.mark.tourillon
@@ -76,7 +90,9 @@ async def test_node_handler_join_triggers_manager_join(
 
     request = build_envelope(
         kind="node.join",
-        payload=manager.serializer.encode({"seeds": ["seed-a", "seed-b"]}),
+        payload=manager.serializer.encode(
+            {"seeds": ["seed-a", "seed-b"], "wait": False}
+        ),
         schema_id=manager.serializer.schema_id,
     )
 
@@ -84,9 +100,7 @@ async def test_node_handler_join_triggers_manager_join(
 
     assert manager.join_calls == [["seed-a", "seed-b"]]
     assert responses[0].kind == "node.join.accept"
-    assert manager.serializer.decode(responses[0].payload)["message"].startswith(
-        "Join operation"
-    )
+    assert manager.serializer.decode(responses[0].payload) == {"node_id": "node-local"}
 
 
 @pytest.mark.tourillon
@@ -102,7 +116,7 @@ async def test_node_handler_join_rejects_lifecycle_error(
     monkeypatch.setattr(node_handler, "get_manager", lambda: manager)
     request = build_envelope(
         kind="node.join",
-        payload=manager.serializer.encode({"seeds": ["seed-a"]}),
+        payload=manager.serializer.encode({"seeds": ["seed-a"], "wait": False}),
         schema_id=manager.serializer.schema_id,
     )
 
@@ -118,7 +132,14 @@ async def test_node_handler_join_rejects_lifecycle_error(
 @pytest.mark.tourillon
 @pytest.mark.parametrize(
     "payload",
-    [[], {"seeds": "node-a"}, {"seeds": [1]}, {"seeds": [""]}, {"extra": 1}],
+    [
+        [],
+        {"seeds": "node-a", "wait": False},
+        {"seeds": [1], "wait": False},
+        {"seeds": [""], "wait": False},
+        {"extra": 1},
+        {"seeds": None},
+    ],
 )
 async def test_node_join_rejects_invalid_payload(
     monkeypatch: pytest.MonkeyPatch, payload: object
@@ -156,7 +177,7 @@ async def test_node_handler_drain(
     request = build_envelope(
         kind="node.drain",
         payload=manager.serializer.encode(
-            {"extra": 1} if outcome == "malformed" else {}
+            {"extra": 1} if outcome == "malformed" else {"wait": False}
         ),
         schema_id=manager.serializer.schema_id,
     )
@@ -167,7 +188,8 @@ async def test_node_handler_drain(
     assert responses[0].kind == f"node.drain.{expected}"
     assert responses[0].correlation_id == request.correlation_id
     assert manager.drain_calls == (1 if outcome == "accept" else 0)
-    assert manager.serializer.decode(responses[0].payload)["message"]
+    payload = manager.serializer.decode(responses[0].payload)
+    assert payload["node_id" if outcome == "accept" else "message"]
 
 
 @pytest.mark.tourillon

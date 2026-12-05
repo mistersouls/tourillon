@@ -12,48 +12,126 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
+from typing import Literal
 
 from tourclient.core import Transport
+from tourclient.exception import RequestRejectedError
 from tourlib import Serializer
+from tourlib.envelope import Envelope
 from tourlib.exceptions import ResponseError
-from tourlib.models.node import DrainRequest, DrainResponse, JoinRequest, JoinResponse
+from tourlib.models.node import (
+    DrainRequest,
+    JoinRequest,
+    NodeAccepted,
+    NodeCompleted,
+    NodeFailed,
+    NodeHeartbeat,
+    NodeOperationEvent,
+    NodeProgress,
+    NodeRejected,
+    NodeStage,
+    NodeTransfer,
+    decode_node_event,
+)
+
+_ADMISSION = ("accept", "reject")
+_AFTER_ACCEPT = ("progress", "transfer", "heartbeat", "completed", "failed")
+_STAGES = {
+    "join": frozenset(
+        {
+            NodeStage.JOINING,
+            NodeStage.BOOTSTRAPPED,
+            NodeStage.SYNC_IN,
+            NodeStage.SYNCED_IN,
+            NodeStage.READY,
+            NodeStage.FAILED,
+        }
+    ),
+    "drain": frozenset(
+        {NodeStage.DRAINING, NodeStage.SYNC_OUT, NodeStage.SYNCED_OUT, NodeStage.IDLE}
+    ),
+}
 
 
 class NodeService:
-    def __init__(
-        self,
-        transport: Transport,
-        serializer: Serializer,
-    ) -> None:
+    def __init__(self, transport: Transport, serializer: Serializer) -> None:
         self._transport = transport
         self._serializer = serializer
 
-    async def join(self, req: JoinRequest) -> JoinResponse:
-        response = await self._transport.request(kind="node.join", document=req)
-        if response.kind not in ("node.join.accept", "node.join.reject"):
-            raise ResponseError(f"Unexpected node join response kind: {response.kind}")
+    def join(self, request: JoinRequest) -> AsyncGenerator[NodeOperationEvent]:
+        """Submit once; stop at acceptance or, with wait, the terminal outcome."""
+        return self._operate("join", request)
 
-        data: Mapping[str, Any] = self._serializer.decode(response.payload)
-        if not isinstance(data, Mapping) or not isinstance(data.get("message"), str):
-            raise ResponseError("Invalid node join response")
+    def drain(self, request: DrainRequest) -> AsyncGenerator[NodeOperationEvent]:
+        """Submit once; stop at acceptance or, with wait, the terminal outcome."""
+        return self._operate("drain", request)
 
-        return JoinResponse(
-            success=response.kind == "node.join.accept", message=data["message"]
-        )
+    def _decode(
+        self, op: str, response: Envelope, allowed: tuple[str, ...]
+    ) -> NodeOperationEvent:
+        prefix, _, suffix = response.kind.rpartition(".")
 
-    async def drain(self) -> DrainResponse:
-        response = await self._transport.request(
-            kind="node.drain", document=DrainRequest()
-        )
-        if response.kind not in ("node.drain.accept", "node.drain.reject"):
-            raise ResponseError(f"Unexpected node drain response kind: {response.kind}")
+        if prefix != f"node.{op}" or suffix not in allowed:
+            raise ResponseError(f"Unexpected node {op} response kind: {response.kind}")
 
-        data = self._serializer.decode(response.payload)
-        if not isinstance(data, Mapping) or not isinstance(data.get("message"), str):
-            raise ResponseError("Invalid node drain response")
+        if response.mode != Envelope.MODE_RPC:
+            raise ResponseError(f"Invalid node {op} response mode")
 
-        return DrainResponse(
-            success=response.kind == "node.drain.accept", message=data["message"]
-        )
+        try:
+            data = self._serializer.decode(response.payload)
+            return decode_node_event(suffix, data)
+        except (TypeError, ValueError) as exc:
+            raise ResponseError(
+                f"Invalid node {op} response ({suffix}): {exc}"
+            ) from exc
+
+    async def _operate(
+        self, op: Literal["join", "drain"], request: JoinRequest | DrainRequest
+    ) -> AsyncGenerator[NodeOperationEvent]:
+        allowed = _ADMISSION
+        node_id = None
+        stream = self._transport.stream(kind=f"node.{op}", document=request)
+
+        async with aclosing(stream):
+            async for response in stream:
+                event = self._decode(op, response, allowed)
+
+                if isinstance(event, NodeHeartbeat):
+                    continue
+
+                if isinstance(event, NodeRejected):
+                    raise RequestRejectedError(f"node.{op}", {"message": event.message})
+
+                if isinstance(event, NodeAccepted):
+                    node_id = event.node_id
+
+                _validate_observation(op, event, node_id)
+
+                if not request.wait or isinstance(event, (NodeFailed, NodeCompleted)):
+                    break
+
+                allowed = _AFTER_ACCEPT
+                yield event
+            else:
+                raise ResponseError(f"node.{op} stream ended without a terminal event")
+
+        # Release the correlation before handing the terminal event to the caller.
+        yield event
+
+
+def _validate_observation(
+    op: Literal["join", "drain"], event: NodeOperationEvent, node_id: str | None
+) -> None:
+    if isinstance(event, NodeCompleted) and event.node_id != node_id:
+        raise ResponseError("node operation completed on a different node")
+
+    if isinstance(event, NodeTransfer):
+        expected = "received" if op == "join" else "sent"
+
+        if event.direction != expected:
+            raise ResponseError(f"invalid transfer direction for node.{op}")
+
+    if isinstance(event, NodeProgress) and event.stage not in _STAGES[op]:
+        raise ResponseError(f"invalid stage for node.{op}: {event.stage.value}")

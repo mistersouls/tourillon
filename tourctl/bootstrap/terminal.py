@@ -14,7 +14,8 @@
 
 import os
 import sys
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
+from contextvars import ContextVar
 from typing import TextIO
 
 from cyclopts.exceptions import CycloptsError
@@ -22,7 +23,9 @@ from rich.console import Console
 from rich.text import Text
 
 from tourctl.core.kv import LABEL_WIDTH
+from tourctl.core.node_operation import PROGRESS_LABEL_WIDTH, OperationOutput
 from tourctl.core.render import JsonDocument
+from tourctl.core.status import STATUS_LABEL_WIDTH
 
 
 def supports_style(stream: TextIO) -> bool:
@@ -49,56 +52,130 @@ def heading_parts(message: str, style: str) -> list[tuple[str, str]]:
     return [(style, label), ("", separator + detail)]
 
 
-def _inspect_parts(line: str) -> Iterator[tuple[str, str]]:
-    indent = len(line) - len(line.lstrip(" "))
-
-    if indent == 2:
-        section, separator, detail = line.partition("  (")
-        yield "bold", section
-        yield "", separator + detail
-    elif line.startswith("Snapshot at:") or (indent == 4 and ":" in line):
-        yield from heading_parts(line, "bold")
-    else:
+def _status_parts(line: str) -> Iterator[tuple[str, str]]:
+    if not line:
+        yield "", ""
+    elif not line.startswith(" "):
+        yield "bold", line
+    elif line.startswith("    "):
         yield "", line
+    else:
+        yield from _row_parts(line, STATUS_LABEL_WIDTH)
+
+
+def _row_parts(line: str, width: int) -> Iterator[tuple[str, str]]:
+    label = line[: 2 + width]
+    yield "bold" if label.strip() else "", label
+    yield "", line[2 + width :]
+
+
+def progress_parts(line: str) -> Iterator[tuple[str, str]]:
+    if line.startswith("  "):
+        yield from _row_parts(line, PROGRESS_LABEL_WIDTH)
+    else:
+        title, separator, address = line.partition(" · ")
+        yield "bold", title
+        yield "", separator + address
+
+
+_progress_line_active: ContextVar[bool] = ContextVar(
+    "tourctl_progress_line_active", default=False
+)
+
+
+def _finish_progress_line() -> None:
+    if _progress_line_active.get():
+        print("", flush=True)
+        _progress_line_active.set(False)
+
+
+def _write_progress(update: OperationOutput) -> None:
+    message, transfer = update.text, update.live
+
+    if _progress_line_active.get() and not transfer:
+        _finish_progress_line()
+
+    if sys.stdout.isatty():
+        console = literal_console(sys.stdout)
+
+        if not transfer and not message.startswith("  "):
+            console.print()
+
+        if transfer:
+            sys.stdout.write("\r")
+            sys.stdout.flush()
+            console.print(_rich_text(progress_parts(message)), end="")
+        else:
+            console.print(_rich_text(progress_parts(message)))
+    else:
+        print(message, flush=True)
+
+    _progress_line_active.set(transfer and sys.stdout.isatty())
+
+
+progress_writer: ContextVar[Callable[[OperationOutput], None]] = ContextVar(
+    "tourctl_progress_writer", default=_write_progress
+)
+
+
+def _report_rows(lines: list[str]) -> Iterator[tuple[str, str]]:
+    for line in lines:
+        yield "", "\n"
+
+        if line.startswith("  "):
+            yield from _row_parts(line, LABEL_WIDTH)
+        else:
+            yield "", line
 
 
 def report_parts(message: str, *, success: str) -> Iterator[tuple[str, str]]:
     """Separate display labels from literal values for both terminal renderers."""
     title, *lines = message.split("\n")
 
-    if title.startswith("Inspecting "):
-        yield "bold", "Inspecting"
-        yield "", title.removeprefix("Inspecting")
+    if title.startswith("Node status · "):
+        label, separator, observed = title.partition(" · ")
+        yield "bold", label
+        yield "", separator + observed
 
         for line in lines:
             yield "", "\n"
-            yield from _inspect_parts(line)
+            yield from _status_parts(line)
 
-    elif title in {"Written", "Found", "Deleted", "Write repair"}:
-        yield success, title
-        value_column = 2 + LABEL_WIDTH
-
-        for line in lines:
-            label = line[:value_column]
-            yield "", "\n"
-            yield "bold" if label.strip() else "", label
-            yield "", line[value_column:]
-
+    elif title in {
+        "Written",
+        "Found",
+        "Deleted",
+        "Write repair",
+        "Join requested",
+        "Drain requested",
+    }:
+        yield "bold" if title.endswith(" requested") else success, title
+        yield from _report_rows(lines)
+    elif title.startswith(("Join completed · ", "Drain completed · ")):
+        label, separator, node = title.partition(" · ")
+        yield success, label
+        yield "", separator + node
     else:
         neutral = message == "Not found." or message.startswith("  ")
         yield "" if neutral else success, message
 
 
-def _padded(parts: Iterable[tuple[str, str]]) -> Text:
-    text = Text("\n")
+def _rich_text(parts: Iterable[tuple[str, str]]) -> Text:
+    text = Text()
 
     for style, content in parts:
         text.append(content.replace("\x1b", "?"), style)
 
-    return text.append("\n")
+    return text
+
+
+def _padded(parts: Iterable[tuple[str, str]]) -> Text:
+    return Text("\n").append(_rich_text(parts)).append("\n")
 
 
 def terminal_result(result: object) -> object:
+    _finish_progress_line()
+
     if (
         not isinstance(result, str)
         or isinstance(result, JsonDocument)
@@ -110,4 +187,8 @@ def terminal_result(result: object) -> object:
 
 
 def terminal_error(error: str | CycloptsError) -> Text:
-    return _padded(heading_parts(str(error), "bold red"))
+    _finish_progress_line()
+
+    message = str(error)
+    style = "bold yellow" if message.startswith("Result unknown:") else "bold red"
+    return _padded(heading_parts(message, style))

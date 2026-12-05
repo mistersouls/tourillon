@@ -16,15 +16,15 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
-from tourclient.core.services.inspect import InspectService
 from tourclient.core.services.kv import KvService
 from tourclient.core.services.node import NodeService
 from tourclient.core.services.probe import ProbeService
+from tourclient.core.services.status import StatusService
 from tourclient.core.transport import Transport
 from tourlib import Serializer
 
 # Service type alias for type hints
-ServiceType = ProbeService | InspectService | NodeService | KvService
+ServiceType = ProbeService | StatusService | NodeService | KvService
 
 
 @dataclass(frozen=True)
@@ -42,13 +42,14 @@ SERVICE_REGISTRY: dict[str, ServiceRegistration] = {
         supported_endpoints=frozenset(["client", "peer"]),  # type: ignore[arg-type]
         factory=ProbeService,
     ),
-    "inspect": ServiceRegistration(
-        name="inspect",
+    "status": ServiceRegistration(
+        name="status",
         supported_endpoints=frozenset(["peer"]),  # type: ignore[arg-type]
-        factory=InspectService,
+        factory=StatusService,
     ),
     "node": ServiceRegistration(
         name="node",
+        # Join/drain expose one event stream, bounded by admission or completion.
         supported_endpoints=frozenset(["peer"]),  # type: ignore[arg-type]
         factory=NodeService,
     ),

@@ -25,13 +25,16 @@ from rich.color import Color
 from rich.console import Console
 from rich.text import Text
 
+from tests.helpers.status import make_node_status
 from tourclient import KvService
 from tourctl.bootstrap.console_output import ConsoleOutput
 from tourctl.bootstrap.main import main
-from tourctl.bootstrap.terminal import terminal_result
+from tourctl.bootstrap.terminal import progress_writer, terminal_result
 from tourctl.core.interactive import UNKNOWN_RESULT, SessionNotice
 from tourctl.core.kv import use_kv_service
+from tourctl.core.node_operation import OperationOutput
 from tourctl.core.render import render_json
+from tourctl.core.status import render_status
 
 pytestmark = pytest.mark.tourctl
 
@@ -166,14 +169,41 @@ def test_one_shot_no_color_disables_bold_but_keeps_terminal_spacing(
     assert _run_repair(terminal) == "\n" + _run_repair(StringIO()) + "\n"
 
 
-def test_node_inspect_emphasizes_section_titles_but_not_node_data(
+@pytest.mark.parametrize("interactive", [False, True])
+def test_stream_has_bold_labels_and_only_final_success_is_green(
+    interactive: bool, terminal: TerminalStream
+) -> None:
+    vt = Vt100_Output(terminal, lambda: Size(rows=24, columns=100), term="xterm")
+    with redirect_stdout(terminal), create_app_session(output=vt):
+        output = ConsoleOutput()
+        output.needs_separator = True
+        progress = output.progress if interactive else progress_writer.get()
+        progress(OperationOutput("Join requested · [peer]:7001"))
+        progress(OperationOutput("  Phase          READY"))
+        if interactive:
+            output.result("Join completed · [node]")
+        else:
+            Console(file=terminal).print(terminal_result("Join completed · [node]"))
+
+    text = Text.from_ansi(terminal.getvalue().replace("\r\n", "\n") + "END")
+    assert text.plain == (
+        "\nJoin requested · [peer]:7001\n"
+        "  Phase          READY\n\nJoin completed · [node]\n\nEND"
+    )
+    console = Console()
+    for label in ("Join requested", "Phase"):
+        style = text.get_style_at_offset(console, text.plain.index(label))
+        assert style.bold and style.color is None
+    completed = text.get_style_at_offset(console, text.plain.index("Join completed"))
+    assert completed.bold and completed.color.number == Color.parse("green").number
+    for literal in ("[peer]", "READY", "[node]"):
+        assert not text.get_style_at_offset(console, text.plain.index(literal))
+
+
+def test_node_status_emphasizes_titles_and_labels_but_not_node_data(
     terminal: TerminalStream,
 ) -> None:
-    report = (
-        "Inspecting example:7001 (node-3) ...\nSnapshot at: 2026-12-05\n\n"
-        "  Cluster membership  (as seen by node-3)\n"
-        "    Members:  1 total\n      node-3   READY"
-    )
+    report = render_status(make_node_status())
 
     with redirect_stdout(terminal):
         result = terminal_result(report)
@@ -182,11 +212,82 @@ def test_node_inspect_emphasizes_section_titles_but_not_node_data(
     assert result.plain == f"\n{report}\n"
     console = Console()
 
-    for label in ("Inspecting", "Snapshot at", "Cluster membership", "Members"):
+    for label in ("Node status", "Identity", "Ring", "Node ID", "Replica pids"):
         assert result.get_style_at_offset(console, result.plain.index(label)).bold
 
-    for value in ("example:7001", "as seen by node-3", "1 total", "READY"):
+    for value in ("observed at", "node-2", "131,072", "0 – 24,575", "READY"):
         assert not result.get_style_at_offset(console, result.plain.index(value))
+
+
+def test_live_transfer_replaces_one_terminal_line_and_finishes_before_result(
+    terminal: TerminalStream,
+) -> None:
+    vt = Vt100_Output(terminal, lambda: Size(rows=24, columns=100), term="xterm")
+
+    with redirect_stdout(terminal), create_app_session(output=vt):
+        output = ConsoleOutput()
+        output.progress(
+            OperationOutput(
+                "  Replica AE     sync-in · 1.0MiB received · elapsed 00:10", live=True
+            )
+        )
+        output.progress(
+            OperationOutput(
+                "  Replica AE     sync-in · 2.0MiB received · elapsed 00:20", live=True
+            )
+        )
+        output.result("Join completed · node-a")
+
+    rendered = terminal.getvalue().replace("\r\n", "\n")
+    assert rendered.count("\r") == 2
+    assert "1.0MiB" in rendered and "2.0MiB" in rendered
+    assert "Join completed" in rendered and "node-a\n\n" in rendered
+
+
+def test_one_shot_transfer_progress_refreshes_before_final_report(
+    terminal: TerminalStream,
+) -> None:
+    vt = Vt100_Output(terminal, lambda: Size(rows=24, columns=100), term="xterm")
+
+    with redirect_stdout(terminal), create_app_session(output=vt):
+        progress = progress_writer.get()
+        progress(
+            OperationOutput(
+                "  Replica AE     sync-out · 1.0MiB sent · elapsed 00:10", live=True
+            )
+        )
+        progress(
+            OperationOutput(
+                "  Replica AE     sync-out · 2.0MiB sent · elapsed 00:20", live=True
+            )
+        )
+        Console(file=terminal).print(terminal_result("Drain completed · node-b"))
+
+    rendered = terminal.getvalue().replace("\r\n", "\n")
+    assert rendered.count("\r") == 2
+    assert "2.0MiB" in rendered
+    assert "Drain completed" in rendered and "node-b" in rendered
+    assert rendered.index("\n") < rendered.index("Drain completed")
+
+
+@pytest.mark.parametrize("interactive", [False, True])
+def test_refresh_is_explicit_not_inferred_from_message_text(
+    interactive: bool, terminal: TerminalStream
+) -> None:
+    vt = Vt100_Output(terminal, lambda: Size(rows=24, columns=100), term="xterm")
+
+    with redirect_stdout(terminal), create_app_session(output=vt):
+        output = ConsoleOutput()
+        progress = output.progress if interactive else progress_writer.get()
+        progress(OperationOutput("  Replica AE     text · elapsed 00:01"))
+        progress(OperationOutput("  Arbitrary      updating", live=True))
+
+        if interactive:
+            output.result("Done")
+        else:
+            terminal_result("Done")
+
+    assert terminal.getvalue().replace("\r\n", "\n").count("\r") == 1
 
 
 def test_one_shot_json_is_byte_identical_on_terminal_and_pipe(

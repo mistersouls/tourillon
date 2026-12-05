@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+from collections.abc import AsyncGenerator, AsyncIterator
 
 from tourillon.core.log import describe
 from tourillon.core.log import logger as _logger
@@ -53,12 +54,18 @@ class EnvelopeSession:
         self._telemetry = telemetry
         self._endpoint = endpoint
         self._in_flight = 0
+        self._streams: set[asyncio.Task] = set()
+        self._disconnected = False
 
     async def serve(self) -> None:
         semaphore = asyncio.Semaphore(self._max_in_flight)
         tasks: set[asyncio.Task[None]] = set()
         peer = self._writer.get_extra_info("peername")
         logger.debug("Session opened from %s", peer)
+
+        # The read loop can be blocked on an in-flight slot, so EOF from
+        # read_envelope alone isn't enough to release a stalled stream.
+        closed = asyncio.create_task(self._watch_connection())
 
         try:
             while True:
@@ -85,6 +92,8 @@ class EnvelopeSession:
                 tasks.add(task)
                 task.add_done_callback(tasks.discard)
         finally:
+            self._disconnect()
+
             if tasks:
                 logger.debug(
                     "Waiting for %s in-flight task(s) from %s", len(tasks), peer
@@ -93,8 +102,25 @@ class EnvelopeSession:
 
             if not self._writer.is_closing():
                 self._writer.close()
-                await self._writer.wait_closed()
+
+            await closed
             logger.debug("Session fully closed from %s", peer)
+
+    async def _watch_connection(self) -> None:
+        try:
+            await self._writer.wait_closed()
+        except OSError as exc:
+            logger.debug("Session transport closed: %s", exc)
+        finally:
+            self._disconnect()
+
+    def _disconnect(self) -> None:
+        self._disconnected = True
+
+        for stream in self._streams:
+            stream.cancel()
+
+        self._streams.clear()
 
     async def _process_envelope(
         self,
@@ -147,8 +173,26 @@ class EnvelopeSession:
             logger.debug("Processed FNF envelope kind=%s", envelope.kind)
             return
 
-        async for response in responses:
-            await self._write_envelope(response)
+        await self._write_responses(responses)
+
+    async def _write_responses(self, responses: AsyncIterator[Envelope]) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+
+        try:
+            async for response in responses:
+                if self._disconnected:
+                    break
+
+                # Admission is complete at the first reply. On disconnect,
+                # cancel response streaming, not admission or FNF side effects.
+                self._streams.add(task)
+                await self._write_envelope(response)
+        finally:
+            self._streams.discard(task)
+
+            if isinstance(responses, AsyncGenerator):
+                await responses.aclose()
 
     async def _handler_failed(self, envelope: Envelope, exc: Exception) -> None:
         self._telemetry.protocol_errors_total.labels(endpoint=self._endpoint).inc()

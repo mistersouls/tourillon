@@ -16,7 +16,12 @@ import sys
 
 from cyclopts import App
 
-from tourctl.bootstrap.terminal import literal_console, terminal_error, terminal_result
+from tourctl.bootstrap.terminal import (
+    _finish_progress_line,
+    literal_console,
+    terminal_error,
+    terminal_result,
+)
 from tourctl.bootstrap.usecases.kv import delete, get, put, repair
 from tourctl.bootstrap.usecases.node import node_app
 from tourctl.bootstrap.usecases.probe import probe_app
@@ -66,6 +71,8 @@ def main(tokens: list[str] | None = None) -> None:
             error_formatter=terminal_error if sys.stderr.isatty() else None,
         )
     except SystemExit as exc:
+        _finish_progress_line()
+
         if not isinstance(exc.code, str) or not sys.stderr.isatty():
             raise
 

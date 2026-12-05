@@ -103,7 +103,10 @@ Therefore:
 7. **Never commit secrets, certificates or key material.** `.certs/`, `.config/`, `.data/` are git-ignored; keep generated material there or in `tmp_path`.
 8. **Do not change `uv.lock` by hand.** It is committed deliberately for reproducible builds.
 9. **Add tests for both success and failure paths** whenever you change runtime behaviour.
-10. **No backward compatibility yet.** Tourillon has no public release (versions are `0.1.0.devN`). Wire formats, storage layouts and config may change freely: do not add compatibility shims, lenient decoding of missing fields, or migration code for older nodes or data.
+10. **No backward compatibility yet.** Tourillon is in development with no public release (versions are `0.1.0.devN`) and stays so until the maintainers announce an alpha. Wire formats, storage layouts, config, CLI commands and client APIs may change freely; only clean code is wanted:
+    - no compatibility shims, lenient decoding of missing fields, or migration code for older nodes or data;
+    - no deprecated aliases, renamed-but-kept kinds, legacy CLI commands or options, or dual code paths;
+    - when a feature replaces another, delete the old one outright — handler, kind, wire model, client service, CLI command, tests and docs.
 
 ---
 
@@ -180,7 +183,7 @@ Rules:
 3. the client service in `tourclient/core/services/`,
 4. the registry entry in `tourclient/core/services/registry.py` (including `supported_endpoints`).
 
-Current endpoint matrix: `probe` → client+peer, `kv` → client+peer, `node` → peer, `inspect` → peer.
+Current endpoint matrix: `probe` → client+peer, `kv` → client+peer, `node` → peer, `status` → peer.
 Purely internal kinds (`gossip.*`, `replication.*`, `ae.*`) intentionally have **no** client service.
 
 ### Storage
