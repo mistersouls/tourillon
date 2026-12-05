@@ -108,8 +108,12 @@ async def test_init_client_uses_explicit_tourconf_path(tmp_path: Path) -> None:
             ca_cert_path=ca_cert_path,
             ca_key_path=ca_key_path,
         )
-        async with client(tourconf=tourconf) as tc:
+        async with client(tourconf=tourconf, connect_on_enter=False) as tc:
+            assert not tc.is_connected
+            assert tc.inactivity_duration >= 0
             result = await tc.probe.ping()
+            assert tc.is_connected
+        assert not tc.is_connected
     finally:
         await server.stop()
 

@@ -30,8 +30,8 @@ async def put(
     quorum_write: Annotated[int, Parameter(name=("--quorum-write", "-w"))] = 1,
     json: bool = False,
     opts: GlobalOptions | None = None,
-) -> None:
-    """Write a key/value pair and print the resulting Version."""
+) -> str:
+    """Write a key/value pair and return the resulting Version."""
     opts = opts or GlobalOptions()
     resp = await kv_put(
         key=key,
@@ -45,7 +45,7 @@ async def put(
         tourconf=opts.tourconf,
         context_name=opts.context,
     )
-    print(resp)
+    return resp
 
 
 async def get(
@@ -56,8 +56,8 @@ async def get(
     quorum_read: Annotated[int, Parameter(name=("--quorum-read", "-r"))] = 1,
     json: bool = False,
     opts: GlobalOptions | None = None,
-) -> None:
-    """Read a key and print the latest Version, if any."""
+) -> str:
+    """Read a key and return the latest Version, if any."""
     opts = opts or GlobalOptions()
     resp = await kv_get(
         key=key,
@@ -69,7 +69,7 @@ async def get(
         tourconf=opts.tourconf,
         context_name=opts.context,
     )
-    print(resp)
+    return resp
 
 
 async def delete(
@@ -80,8 +80,8 @@ async def delete(
     quorum_write: Annotated[int, Parameter(name=("--quorum-write", "-w"))] = 1,
     json: bool = False,
     opts: GlobalOptions | None = None,
-) -> None:
-    """Delete a key and print the resulting tombstone Version."""
+) -> str:
+    """Delete a key and return the resulting tombstone Version."""
     opts = opts or GlobalOptions()
     resp = await kv_delete(
         key=key,
@@ -93,7 +93,7 @@ async def delete(
         tourconf=opts.tourconf,
         context_name=opts.context,
     )
-    print(resp)
+    return resp
 
 
 async def repair(
@@ -101,7 +101,7 @@ async def repair(
     quorum_write: Annotated[int, Parameter(name=("--quorum-write", "-w"))] = 1,
     json: bool = False,
     opts: GlobalOptions | None = None,
-) -> None:
+) -> str:
     """Resume an under-replicated write from the handle its failure returned."""
     opts = opts or GlobalOptions()
     resp = await kv_repair(
@@ -111,4 +111,4 @@ async def repair(
         tourconf=opts.tourconf,
         context_name=opts.context,
     )
-    print(resp)
+    return resp

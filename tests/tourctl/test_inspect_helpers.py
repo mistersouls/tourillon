@@ -17,10 +17,10 @@ import ssl
 import pytest
 
 from tourclient.exception import UnknownServiceError
+from tourctl.core.error import INSPECT_ERROR_PROFILE, handle_error
 from tourctl.core.inspect import (
     _format_pid_label,
     _gossip_state,
-    _inspect_error_message,
     _merge_members,
     _render_text,
 )
@@ -108,7 +108,7 @@ def _node_info(*, members: tuple[MemberInspect, ...]) -> NodeInfo:
 def test_inspect_error_message_branches(
     exc: Exception, context_name: str | None, expected: str
 ) -> None:
-    assert expected in _inspect_error_message(exc, context_name)
+    assert expected in handle_error(exc, context_name, INSPECT_ERROR_PROFILE)
 
 
 @pytest.mark.tourctl

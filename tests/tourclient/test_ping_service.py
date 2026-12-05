@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import ssl
 from collections.abc import AsyncIterator
 
@@ -22,7 +23,7 @@ from tourclient.core import ProbeService, Transport
 from tourlib.adapter import MsgPackSerializer
 from tourlib.constant import MSGPACK_SCHEMA_ID
 from tourlib.envelope import Envelope, replay_envelope
-from tourlib.exceptions import ResponseError
+from tourlib.exceptions import ResponseError, ResponseTimeoutError
 
 
 @pytest.mark.asyncio
@@ -92,6 +93,51 @@ async def test_probe_service_ping_requires_transport_connected(
 
     with pytest.raises(OSError):
         await service.ping()
+
+    assert not transport.is_connected
+
+
+@pytest.mark.asyncio
+async def test_probe_ping_uses_the_requested_timeout_and_closes_transport(
+    mtls_contexts: tuple[ssl.SSLContext, ssl.SSLContext],
+) -> None:
+    server_ssl, client_ssl = mtls_contexts
+    serializer = MsgPackSerializer()
+
+    async def slow_ping_handler(request: Envelope) -> AsyncIterator[Envelope]:
+        await asyncio.sleep(0.05)
+        yield replay_envelope(
+            kind="probe.pong",
+            request=request,
+            payload=serializer.encode(
+                {
+                    "node_id": "slow-server",
+                    "timestamp_ms": 1,
+                    "recv_ms": 2,
+                }
+            ),
+        )
+
+    server = await start_envelope_server(
+        {"probe.ping": slow_ping_handler},
+        server_ssl,
+    )
+
+    try:
+        host, port = server.endpoint
+        transport = Transport(
+            bind=f"{host}:{port}",
+            ssl_context=client_ssl,
+            serializer=serializer,
+        )
+        service = ProbeService(transport, serializer=serializer)
+
+        with pytest.raises(ResponseTimeoutError):
+            await service.ping(timeout=0.001)
+
+        assert not transport.is_connected
+    finally:
+        await server.stop()
 
 
 @pytest.mark.asyncio

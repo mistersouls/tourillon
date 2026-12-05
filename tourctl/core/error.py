@@ -14,6 +14,7 @@
 
 import ssl
 from dataclasses import dataclass
+from typing import NoReturn
 
 from tourclient.exception import UnknownServiceError
 from tourlib import ValidationError
@@ -81,6 +82,10 @@ NODE_DRAIN_ERROR_PROFILE = ErrorProfile(
     unreachable="Unable to reach the Tourillon node for drain",
     invalid_response="Tourillon node returned an invalid drain response",
 )
+
+
+def raise_user_error(message: str) -> NoReturn:
+    raise SystemExit(message)
 
 
 def _config_error_message(exc: Exception, context_name: str | None) -> str | None:

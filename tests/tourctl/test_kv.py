@@ -235,15 +235,15 @@ async def test_tourctl_kv_core_supports_typed_inputs_and_json_output(
     assert put_json["data"] == {"type": "bytes", "base64": expected_b64}
     assert get_json["data"] == {"type": "bytes", "base64": expected_b64}
     assert delete_json["data"] == {"type": "bytes", "base64": ""}
-    assert "Key:" in get_text_output
-    assert "Namespace:" in get_text_output
-    assert "Value:" in get_text_output
+    assert get_text_output.startswith("Found\n")
+    assert "  Key              7" in get_text_output
+    assert "  Namespace        11" in get_text_output
+    assert "  Value            " in get_text_output
     assert f"{expected_b64} (3 bytes total)" in get_text_output
-    assert "Metadata" in get_text_output
-    assert "HLC:" in get_text_output
-    assert "counter=0" in get_text_output
-    assert "node_id=n1" in get_text_output
-    assert "Quorum W:    1" in get_text_output
+    assert "  Version          1:0:n1" in get_text_output
+    assert "  Time             1970-01-01T00:00:00.001Z" in get_text_output
+    assert "  Read quorum      1" in get_text_output
+    assert "  Version quorum   1" in get_text_output
 
 
 @pytest.mark.asyncio
@@ -311,9 +311,9 @@ def test_tourctl_kv_cli_forwards_typed_options(
         result_action="return_value",
     )
 
-    assert get_result is None
-    assert delete_result is None
-    assert capsys.readouterr().out == "ok-get\nok-delete\n"
+    assert get_result == "ok-get"
+    assert delete_result == "ok-delete"
+    assert capsys.readouterr().out == ""
     assert captured["get"]["key"] == "my-key"
     assert captured["get"]["namespace"] == "space-1"
     assert captured["get"]["key_type"] == "auto"
@@ -355,14 +355,10 @@ async def test_kv_get_pretty_renders_bytes_fields_as_base64(
     ns_b64 = base64.b64encode(b"ab").decode("ascii")
     value_b64 = base64.b64encode(b"\x00\xff").decode("ascii")
 
-    lines = output.splitlines()
-    assert len(lines) == 3
-    assert lines[0].startswith("Key:")
-    assert lines[1].startswith("Namespace:")
-    assert lines[2].startswith("Value:")
-    assert f"{key_b64} (2 bytes total)" in lines[0]
-    assert f"{ns_b64} (2 bytes total)" in lines[1]
-    assert f"{value_b64} (2 bytes total)" in lines[2]
+    assert output.startswith("Found\n")
+    assert f"  Key              {key_b64} (2 bytes total)" in output
+    assert f"  Namespace        {ns_b64} (2 bytes total)" in output
+    assert f"  Value            {value_b64} (2 bytes total)" in output
 
 
 @pytest.mark.asyncio
@@ -412,10 +408,13 @@ async def test_kv_repair_renders_the_outcome(monkeypatch: pytest.MonkeyPatch) ->
     assert seen["token"] == "tok"
     assert seen["quorum_write"] == 2
     lines = output.splitlines()
-    assert lines[0].startswith("Issue:")
-    assert "Repaired." in lines[0]
-    assert "3" in lines[1]
-    assert "tok" in lines[2]
+    assert lines[0] == "Write repair"
+    assert lines[1].startswith("  Result")
+    assert "repaired" in lines[1]
+    assert lines[2].startswith("  Replicas")
+    assert "3" in lines[2]
+    assert lines[3].startswith("  Token")
+    assert "tok" in lines[3]
 
 
 @pytest.mark.asyncio
@@ -491,8 +490,8 @@ def test_tourctl_repair_cli_forwards_the_token_and_quorum(
         result_action="return_value",
     )
 
-    assert result is None
-    assert capsys.readouterr().out == "ok-repair\n"
+    assert result == "ok-repair"
+    assert capsys.readouterr().out == ""
     assert captured["token"] == "tok-123"
     assert captured["quorum_write"] == 2
     assert captured["as_json"] is True

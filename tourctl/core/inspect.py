@@ -12,14 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import json
 from dataclasses import asdict
 from pathlib import Path
-from typing import NoReturn
 
 from tourclient import InspectService, client
 from tourclient.exception import UnknownServiceError
-from tourctl.core.error import INSPECT_ERROR_PROFILE, handle_error
+from tourctl.core.error import (
+    INSPECT_ERROR_PROFILE,
+    handle_error,
+    raise_user_error,
+)
+from tourctl.core.render import render_json
 from tourlib.exceptions import ValidationError
 from tourlib.models.inspect import (
     DEFAULT_INSPECT_LIMIT,
@@ -27,16 +30,6 @@ from tourlib.models.inspect import (
     NodeInfo,
     NodeInspectRequest,
 )
-
-
-def _raise_user_error(message: str) -> NoReturn:
-    raise SystemExit(message)
-
-
-def _inspect_error_message(exc: Exception, context_name: str | None) -> str:
-    if isinstance(exc, UnknownServiceError):
-        return str(exc)
-    return handle_error(exc, context_name, INSPECT_ERROR_PROFILE)
 
 
 async def _run_node_inspect(
@@ -82,7 +75,7 @@ async def inspect_node(
             cursor=cursor,
         )
     except ValidationError as exc:
-        _raise_user_error(f"Invalid node inspect request: {exc}")
+        raise_user_error(f"Invalid node inspect request: {exc}")
 
     try:
         chunks = await _run_node_inspect(
@@ -92,15 +85,10 @@ async def inspect_node(
             context_name=context_name,
         )
     except Exception as exc:
-        _raise_user_error(_inspect_error_message(exc, context_name))
+        raise_user_error(handle_error(exc, context_name, INSPECT_ERROR_PROFILE))
 
     if as_json:
-        return json.dumps(
-            [asdict(chunk) for chunk in chunks],
-            ensure_ascii=False,
-            indent=2,
-            sort_keys=True,
-        )
+        return render_json([asdict(chunk) for chunk in chunks])
     return _render_text(address, chunks)
 
 

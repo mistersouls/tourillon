@@ -7,10 +7,15 @@ name = "tourctl"
 version = "0.1.0.dev4"
 description = "Command-line client and operator tools for Tourillon."
 requires-python = ">=3.14"
-dependencies = ["tourclient", "tourlib"]
+dependencies = [
+    "prompt-toolkit>=3.0.53",
+    "rich>=15.0.0",
+    "tourclient",
+    "tourlib",
+]
 
 [project.scripts]
-tourctl = "tourctl.bootstrap.main:app"
+tourctl = "tourctl.bootstrap.main:main"
 
 [tool.uv]
 package = true
