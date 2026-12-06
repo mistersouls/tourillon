@@ -12,62 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any, Self
 
 from tourlib.exceptions import ValidationError
-
-
-def _exact(data: object, cls: type) -> dict[str, Any]:
-    names = {field.name for field in fields(cls)}
-
-    if not isinstance(data, Mapping) or data.keys() != names:
-        raise ValidationError(f"expected {cls.__name__} fields {sorted(names)}")
-
-    return dict(data)
-
-
-def _check(
-    model: object,
-    *,
-    counts: tuple[str, ...] = (),
-    flags: tuple[str, ...] = (),
-    texts: tuple[str, ...] = (),
-    optional_texts: tuple[str, ...] = (),
-) -> None:
-    _require(model, counts, _is_count, "a non-negative integer")
-    _require(model, flags, _is_flag, "a boolean")
-    _require(model, texts, _is_text, "a non-empty string")
-    _require(model, optional_texts, _is_optional_text, "a non-empty string or null")
-
-
-def _require(
-    model: object,
-    names: tuple[str, ...],
-    valid: Callable[[object], bool],
-    expected: str,
-) -> None:
-    for name in names:
-        if not valid(getattr(model, name)):
-            raise ValidationError(f"{name} must be {expected}")
-
-
-def _is_count(value: object) -> bool:
-    return type(value) is int and value >= 0
-
-
-def _is_flag(value: object) -> bool:
-    return type(value) is bool
-
-
-def _is_text(value: object) -> bool:
-    return isinstance(value, str) and bool(value)
-
-
-def _is_optional_text(value: object) -> bool:
-    return value is None or _is_text(value)
+from tourlib.validation import model_fields, validate_fields
 
 
 @dataclass(frozen=True)
@@ -76,7 +26,7 @@ class StatusRequest:
 
     @classmethod
     def from_dict(cls, data: object) -> Self:
-        _exact(data, cls)
+        model_fields(data, cls)
         return cls()
 
     def to_dict(self) -> dict[str, Any]:
@@ -89,11 +39,11 @@ class Failure:
     at: str
 
     def __post_init__(self) -> None:
-        _check(self, texts=("message", "at"))
+        validate_fields(self, texts=("message", "at"))
 
     @classmethod
     def from_dict(cls, data: object) -> Self:
-        return cls(**_exact(data, cls))
+        return cls(**model_fields(data, cls))
 
 
 def _failure(value: object) -> Failure | None:
@@ -126,7 +76,7 @@ class RingStatus:
     pid_ranges: tuple[tuple[int, int], ...]
 
     def __post_init__(self) -> None:
-        _check(
+        validate_fields(
             self,
             counts=("total_partitions", "replicated_partitions", "vnode_ranges"),
         )
@@ -162,7 +112,7 @@ class RingStatus:
 
     @classmethod
     def from_dict(cls, data: object) -> Self:
-        document = _exact(data, cls)
+        document = model_fields(data, cls)
         raw = document["pid_ranges"]
 
         if not isinstance(raw, list | tuple):
@@ -190,7 +140,7 @@ class GossipStatus:
     last_stop_failure: Failure | None
 
     def __post_init__(self) -> None:
-        _check(
+        validate_fields(
             self,
             counts=(
                 "members",
@@ -208,7 +158,7 @@ class GossipStatus:
 
     @classmethod
     def from_dict(cls, data: object) -> Self:
-        document = _exact(data, cls)
+        document = model_fields(data, cls)
 
         for name in ("last_hot_failure", "last_ae_failure", "last_stop_failure"):
             document[name] = _failure(document[name])
@@ -235,7 +185,7 @@ class ReplicaStatus:
     last_failure: Failure | None
 
     def __post_init__(self) -> None:
-        _check(
+        validate_fields(
             self,
             counts=(
                 "sweeps",
@@ -260,7 +210,7 @@ class ReplicaStatus:
 
     @classmethod
     def from_dict(cls, data: object) -> Self:
-        document = _exact(data, cls)
+        document = model_fields(data, cls)
         document["last_failure"] = _failure(document["last_failure"])
         return cls(**document)
 
@@ -277,7 +227,7 @@ class NodeStatus:
     replica: ReplicaStatus
 
     def __post_init__(self) -> None:
-        _check(
+        validate_fields(
             self,
             counts=("epoch",),
             texts=("observed_at", "node_id", "address", "phase"),
@@ -297,7 +247,7 @@ class NodeStatus:
 
     @classmethod
     def from_dict(cls, data: object) -> Self:
-        document = _exact(data, cls)
+        document = model_fields(data, cls)
         document["ring"] = RingStatus.from_dict(document["ring"])
         document["gossip"] = GossipStatus.from_dict(document["gossip"])
         document["replica"] = ReplicaStatus.from_dict(document["replica"])

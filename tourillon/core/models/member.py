@@ -17,10 +17,9 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from tourillon.core.models.validator import validate_node_id
 from tourillon.core.spaces.vnode import VNode
 from tourlib.exceptions import ValidationError
-from tourlib.validation import require_str
+from tourlib.validation import require_str, validate_node_id
 
 _TOKEN = re.compile(r"(?:0[xX])?[0-9a-fA-F]{1,32}")
 

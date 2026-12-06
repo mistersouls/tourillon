@@ -18,6 +18,7 @@ from typing import Any
 
 from tourillon.core.models.member import MemberPhase
 from tourlib import ValidationError, require_mapping, require_str
+from tourlib.validation import is_integer
 
 
 @dataclass(frozen=True)
@@ -99,12 +100,10 @@ class NodeState:
         epoch_raw = node_document.get("epoch")
         if epoch_raw is None:
             return 0
-        if (
-            not isinstance(epoch_raw, int)
-            or isinstance(epoch_raw, bool)
-            or epoch_raw < 0
-        ):
+
+        if not is_integer(epoch_raw) or epoch_raw < 0:
             raise ValidationError("node.epoch must be a non-negative integer")
+
         return epoch_raw
 
     @staticmethod

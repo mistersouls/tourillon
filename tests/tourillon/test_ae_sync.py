@@ -583,6 +583,28 @@ def test_scope_round_trips_retention_versions() -> None:
     assert Scope.from_dict(scope.to_dict()) == scope
 
 
+@pytest.mark.parametrize(
+    ("document", "message"),
+    [
+        ({"pids": (0,)}, "pids must be a list"),
+        ({"pids": [True]}, "pids must be a non-empty list of integers >= 0"),
+        (
+            {"pids": [0], "retention_versions": 0},
+            "retention_versions must be an integer >= 1",
+        ),
+        ({"pids": [0], "retention_versions": 65}, "retention_versions must be <= 64"),
+    ],
+)
+def test_scope_reports_first_invalid_field_before_reading_view(
+    document: dict[str, object], message: str
+) -> None:
+    with pytest.raises(ValueError) as exc:
+        Scope.from_dict(document)
+
+    assert type(exc.value) is ValueError
+    assert str(exc.value) == message
+
+
 @pytest.mark.parametrize("versions", [0, 65, True, None])
 def test_scope_rejects_invalid_retention_versions(versions) -> None:
     document = {"pids": [1], "view": bytes(16), "retention_versions": versions}

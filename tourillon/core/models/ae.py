@@ -19,6 +19,14 @@ from tourillon.core.ae.view import VIEW_BYTES
 from tourillon.core.models.storageschema import Key, Keyspace, Pid, Record
 from tourillon.core.storage.cell import BUCKET_SIZE, DIGEST_SIZE, DigestCell
 from tourlib.constant import MAX_ENVELOPE_PAYLOAD
+from tourlib.validation import (
+    is_integer,
+    optional_uint,
+    require_array,
+    require_uint,
+    validate_bytes,
+    validate_uint,
+)
 
 MAX_PIDS_PER_REQUEST = 1 << 17
 MAX_KEYS_PER_REQUEST = 1 << 14
@@ -43,19 +51,19 @@ class Scope:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Scope":
-        pids = _list(data, "pids", MAX_PIDS_PER_REQUEST)
-        if not pids or any(
-            isinstance(p, bool) or not isinstance(p, int) or p < 0 for p in pids
-        ):
+        pids = require_array(data, "pids", MAX_PIDS_PER_REQUEST)
+
+        if not pids or any(not is_integer(pid) or pid < 0 for pid in pids):
             raise ValueError("pids must be a non-empty list of integers >= 0")
 
-        versions = _int(data, "retention_versions", 1)
+        versions = require_uint(data, "retention_versions", 1)
+
         if versions > 64:
             raise ValueError("retention_versions must be <= 64")
 
         return cls(
             pids=tuple(pids),
-            view=_bytes(data["view"], "view", VIEW_BYTES),
+            view=validate_bytes(data["view"], "view", VIEW_BYTES),
             retention_versions=versions,
         )
 
@@ -77,12 +85,12 @@ class RootsRequest:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RootsRequest":
         scope = Scope.from_dict(data["scope"])
-        cells = _list(data, "cells", MAX_PIDS_PER_REQUEST)
+        cells = require_array(data, "cells", MAX_PIDS_PER_REQUEST)
 
         if len(cells) != len(scope.pids):
             raise ValueError("cells length must match pids one to one")
 
-        return cls(scope, tuple(_bytes(c, "cell", _CELL_BYTES) for c in cells))
+        return cls(scope, tuple(validate_bytes(c, "cell", _CELL_BYTES) for c in cells))
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,7 +102,7 @@ class RootsResponse:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RootsResponse":
-        diffs = _list(data, "diffs", MAX_PIDS_PER_REQUEST)
+        diffs = require_array(data, "diffs", MAX_PIDS_PER_REQUEST)
         return cls(tuple(_pair(entry) for entry in diffs))
 
 
@@ -112,7 +120,7 @@ class BucketsRequest:
         scope = Scope.from_dict(data["scope"])
         _ = scope.pid
 
-        return cls(scope=scope, after=_opt_int(data, "after"), limit=_limit(data))
+        return cls(scope=scope, after=optional_uint(data, "after"), limit=_limit(data))
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,10 +136,10 @@ class BucketsResponse:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "BucketsResponse":
-        cells = _list(data, "cells", MAX_PAGE_LIMIT)
+        cells = require_array(data, "cells", MAX_PAGE_LIMIT)
         return cls(
             cells=tuple(_pair(entry) for entry in cells),
-            cursor=_opt_int(data, "cursor"),
+            cursor=optional_uint(data, "cursor"),
         )
 
 
@@ -211,10 +219,13 @@ class KeysResponse:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "KeysResponse":
-        keys = _list(data, "keys", MAX_PAGE_LIMIT)
-        cursor = _opt_bytes(data, "cursor")
+        keys = require_array(data, "keys", MAX_PAGE_LIMIT)
+        raw_cursor = data.get("cursor")
+        cursor = None if raw_cursor is None else validate_bytes(raw_cursor, "cursor")
         return cls(
-            keys=tuple(Key.from_bytes(_bytes(k, "key"), Keyspace.TAGS) for k in keys),
+            keys=tuple(
+                Key.from_bytes(validate_bytes(k, "key"), Keyspace.TAGS) for k in keys
+            ),
             cursor=None if cursor is None else Key.from_bytes(cursor, Keyspace.TAGS),
         )
 
@@ -235,8 +246,8 @@ class FetchRequest:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "FetchRequest":
         scope = Scope.from_dict(data["scope"])
-        raw_keys = _list(data, "keys", MAX_KEYS_PER_REQUEST)
-        keys = tuple(Key.from_tag_bytes(_bytes(k, "key")) for k in raw_keys)
+        raw_keys = require_array(data, "keys", MAX_KEYS_PER_REQUEST)
+        keys = tuple(Key.from_tag_bytes(validate_bytes(k, "key")) for k in raw_keys)
         pid = scope.pid
 
         if not keys or any(k.pid.value != pid for k in keys):
@@ -245,7 +256,7 @@ class FetchRequest:
             )
 
         # Never trust the requester's budget beyond what one envelope holds.
-        max_bytes = min(_int(data, "max_bytes", 1), MAX_BATCH_BYTES)
+        max_bytes = min(require_uint(data, "max_bytes", 1), MAX_BATCH_BYTES)
 
         return cls(scope=scope, keys=keys, max_bytes=max_bytes)
 
@@ -271,9 +282,9 @@ class FetchResponse:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "FetchResponse":
-        raw_records = _list(data, "records", MAX_KEYS_PER_REQUEST)
+        raw_records = require_array(data, "records", MAX_KEYS_PER_REQUEST)
         records = tuple(Record.from_dict(r) for r in raw_records)
-        return cls(records=records, consumed=_int(data, "consumed", 1))
+        return cls(records=records, consumed=require_uint(data, "consumed", 1))
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,7 +301,7 @@ class PushRequest:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PushRequest":
         scope = Scope.from_dict(data["scope"])
-        raw_records = _list(data, "records", MAX_KEYS_PER_REQUEST)
+        raw_records = require_array(data, "records", MAX_KEYS_PER_REQUEST)
         records = tuple(Record.from_dict(r) for r in raw_records)
         pid = scope.pid
 
@@ -316,9 +327,9 @@ class PushResponse:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "PushResponse":
         return cls(
-            applied=_int(data, "applied", 0),
-            already_present=_int(data, "already_present", 0),
-            ignored_retention=_int(data, "ignored_retention", 0),
+            applied=require_uint(data, "applied"),
+            already_present=require_uint(data, "already_present"),
+            ignored_retention=require_uint(data, "ignored_retention"),
         )
 
     def delivery_count(self) -> int:
@@ -326,37 +337,10 @@ class PushResponse:
         return self.applied + self.already_present + self.ignored_retention
 
 
-def _list(data: dict[str, Any], name: str, limit: int) -> list[Any]:
-    value = data[name]
-
-    if not isinstance(value, list):
-        raise ValueError(f"{name} must be a list")
-
-    if len(value) > limit:
-        raise ValueError(f"{name} holds more than {limit} entries")
-
-    return value
-
-
 def _limit(data: dict[str, Any]) -> int:
     # A page larger than one envelope holds is clamped, not refused: the
     # requester simply continues from the returned cursor.
-    return min(_int(data, "limit", 1), MAX_PAGE_LIMIT)
-
-
-def _bytes(value: Any, name: str, size: int | None = None) -> bytes:
-    if not isinstance(value, bytes):
-        raise ValueError(f"{name} must be bytes")
-
-    if size is not None and len(value) != size:
-        raise ValueError(f"{name} must be {size} bytes")
-
-    return value
-
-
-def _opt_bytes(data: dict[str, Any], name: str) -> bytes | None:
-    value = data.get(name)
-    return None if value is None else _bytes(value, name)
+    return min(require_uint(data, "limit", 1), MAX_PAGE_LIMIT)
 
 
 def _pair(entry: Any) -> tuple[int, bytes]:
@@ -364,28 +348,15 @@ def _pair(entry: Any) -> tuple[int, bytes]:
         raise ValueError("entry must be a [number, cell] pair")
 
     number, cell = entry
-    if isinstance(number, bool) or not isinstance(number, int) or number < 0:
-        raise ValueError("entry number must be an integer >= 0")
-
-    return number, _bytes(cell, "cell", _CELL_BYTES)
-
-
-def _int(data: dict[str, Any], name: str, minimum: int = 0) -> int:
-    value = data[name]
-
-    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        raise ValueError(f"{name} must be an integer >= {minimum}")
-
-    return value
-
-
-def _opt_int(data: dict[str, Any], name: str) -> int | None:
-    return None if data.get(name) is None else _int(data, name)
+    return (
+        validate_uint(number, "entry number", error=ValueError),
+        validate_bytes(cell, "cell", _CELL_BYTES),
+    )
 
 
 def _bounds(pid: int, data: dict[str, Any]) -> tuple[bytes, bytes]:
-    start = _bytes(data["start"], "start")
-    stop = _bytes(data["stop"], "stop")
+    start = validate_bytes(data["start"], "start")
+    stop = validate_bytes(data["stop"], "stop")
     prefix = Pid(pid).to_bytes()
 
     if not (start.startswith(prefix) and stop.startswith(prefix)) or start >= stop:

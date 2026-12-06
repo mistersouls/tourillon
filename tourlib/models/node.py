@@ -12,26 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from enum import Enum
 from math import isfinite
-from typing import Any, ClassVar, Literal, Self
+from typing import ClassVar, Literal, Self
 
 from tourlib.exceptions import ValidationError
-from tourlib.validation import validate_node_id_size
-
-
-def _fields(data: object, *names: str) -> Mapping[str, Any]:
-    if not isinstance(data, Mapping) or data.keys() != set(names):
-        raise ValidationError(f"expected payload fields {names}")
-
-    return data
-
-
-def _validate_wait(wait: object) -> None:
-    if not isinstance(wait, bool):
-        raise ValidationError("wait must be a boolean")
+from tourlib.validation import (
+    payload_fields,
+    validate_bool,
+    validate_count,
+    validate_node_id_size,
+    validate_text,
+)
 
 
 @dataclass(frozen=True)
@@ -40,7 +33,7 @@ class JoinRequest:
     wait: bool = False
 
     def __post_init__(self) -> None:
-        _validate_wait(self.wait)
+        validate_bool(self.wait, "wait")
 
         if self.seeds is not None and (
             not isinstance(self.seeds, tuple)
@@ -50,7 +43,7 @@ class JoinRequest:
 
     @classmethod
     def from_dict(cls, data: object) -> Self:
-        document = _fields(data, "seeds", "wait")
+        document = payload_fields(data, "seeds", "wait")
         seeds = document["seeds"]
 
         if seeds is not None and not isinstance(seeds, list):
@@ -64,11 +57,11 @@ class DrainRequest:
     wait: bool = False
 
     def __post_init__(self) -> None:
-        _validate_wait(self.wait)
+        validate_bool(self.wait, "wait")
 
     @classmethod
     def from_dict(cls, data: object) -> Self:
-        return cls(_fields(data, "wait")["wait"])
+        return cls(payload_fields(data, "wait")["wait"])
 
 
 class NodeStage(Enum):
@@ -84,25 +77,13 @@ class NodeStage(Enum):
     IDLE = "idle"
 
 
-def _validate_node(node_id: str) -> None:
-    if not isinstance(node_id, str) or not node_id:
-        raise ValidationError("node_id must be a non-empty string")
-
-    validate_node_id_size(node_id)
-
-
-def _validate_message(message: str) -> None:
-    if not isinstance(message, str) or not message.strip():
-        raise ValidationError("message must be a non-empty string")
-
-
 @dataclass(frozen=True)
 class NodeAccepted:
     node_id: str
     kind: ClassVar[str] = "accept"
 
     def __post_init__(self) -> None:
-        _validate_node(self.node_id)
+        validate_node_id_size(validate_text(self.node_id, "node_id"))
 
 
 @dataclass(frozen=True)
@@ -111,7 +92,7 @@ class NodeRejected:
     kind: ClassVar[str] = "reject"
 
     def __post_init__(self) -> None:
-        _validate_message(self.message)
+        validate_text(self.message, "message", nonblank=True)
 
 
 @dataclass(frozen=True)
@@ -133,10 +114,8 @@ class NodeProgress:
                 "completed sync progress must include transferred bytes"
             )
 
-        if self.bytes_transferred is not None and (
-            type(self.bytes_transferred) is not int or self.bytes_transferred < 0
-        ):
-            raise ValidationError("progress bytes must be a non-negative integer")
+        if self.bytes_transferred is not None:
+            validate_count(self.bytes_transferred, "progress bytes")
 
 
 @dataclass(frozen=True)
@@ -151,8 +130,7 @@ class NodeTransfer:
         if self.direction not in ("received", "sent"):
             raise ValidationError("transfer direction must be received or sent")
 
-        if type(self.bytes_transferred) is not int or self.bytes_transferred < 0:
-            raise ValidationError("transfer bytes must be a non-negative integer")
+        validate_count(self.bytes_transferred, "transfer bytes")
 
         for name, value in (
             ("elapsed_seconds", self.elapsed_seconds),
@@ -180,7 +158,7 @@ class NodeCompleted:
     kind: ClassVar[str] = "completed"
 
     def __post_init__(self) -> None:
-        _validate_node(self.node_id)
+        validate_node_id_size(validate_text(self.node_id, "node_id"))
 
 
 @dataclass(frozen=True)
@@ -189,7 +167,7 @@ class NodeFailed:
     kind: ClassVar[str] = "failed"
 
     def __post_init__(self) -> None:
-        _validate_message(self.message)
+        validate_text(self.message, "message", nonblank=True)
 
 
 @dataclass(frozen=True)
@@ -227,5 +205,5 @@ def decode_node_event(kind: str, data: object) -> NodeOperationEvent:
     if model is None:
         raise ValidationError(f"unknown node operation event: {kind}")
 
-    document = _fields(data, *(field.name for field in fields(model)))
+    document = payload_fields(data, *(field.name for field in fields(model)))
     return model(**document)

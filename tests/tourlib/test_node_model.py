@@ -17,6 +17,7 @@ from dataclasses import FrozenInstanceError
 import pytest
 
 from tourlib.adapter import MsgPackSerializer
+from tourlib.exceptions import ValidationError
 from tourlib.models.node import (
     DrainRequest,
     JoinRequest,
@@ -76,6 +77,13 @@ def test_requests_require_the_current_schema(
 def test_join_distinguishes_empty_and_unspecified_seeds() -> None:
     assert JoinRequest.from_dict({"seeds": None, "wait": False}) == JoinRequest()
     assert JoinRequest.from_dict({"seeds": [], "wait": False}) == JoinRequest(())
+
+
+def test_join_reports_the_expected_fields_before_validating_wait() -> None:
+    with pytest.raises(ValidationError) as exc:
+        JoinRequest.from_dict({"wait": 1})
+
+    assert str(exc.value) == "expected payload fields ('seeds', 'wait')"
 
 
 @pytest.mark.parametrize(

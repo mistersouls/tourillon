@@ -234,6 +234,7 @@ Both CLIs use **cyclopts** (not click/typer/argparse).
 **While changing code**
 
 - Keep changes surgical. Do not reformat, re-sort imports, or "tidy" files you were not asked to change.
+- Reuse shared validation primitives from `tourlib/validation.py`. When moving a check, preserve its accepted inputs, check order, exception type and message; keep domain-specific rules in the model.
 - Respect the layering: `core` → ports only; `infra`/`adapter` → implementations; `bootstrap` → wiring.
 - Keep functions under complexity 8 and keep the license header intact.
 - Keep code visually readable: separate logical steps in functions with blank

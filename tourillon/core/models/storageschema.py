@@ -21,7 +21,7 @@ from typing import Any, Self
 from tourlib.models.ts import WALL_MS_SIZE, HLCTimestamp
 from tourlib.models.version import Address, Meta, Version
 from tourlib.utils.buffer import BytesWalker
-from tourlib.validation import validate_node_id_size
+from tourlib.validation import validate_node_id_size, validate_text
 
 PID_SIZE = 4
 MAX_QUORUM_WRITE = 255
@@ -638,7 +638,8 @@ class ObligationPrefix:
 
     def __post_init__(self) -> None:
         if self.target is not None:
-            self._validate_target(self.target)
+            validate_text(self.target, "obligation target", error=ValueError)
+            validate_node_id_size(self.target)
 
     def to_bytes(self) -> bytes:
         if self.target is None:
@@ -665,12 +666,6 @@ class ObligationPrefix:
         if len(value) > 0xFFFF:
             raise ValueError("metadata field exceeds 65535 bytes")
         return len(value).to_bytes(2, "big") + value
-
-    @staticmethod
-    def _validate_target(target: str) -> None:
-        if not isinstance(target, str) or not target:
-            raise ValueError("obligation target must be a non-empty string")
-        validate_node_id_size(target)
 
 
 @dataclass(frozen=True, slots=True, eq=True)
