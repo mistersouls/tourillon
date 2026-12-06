@@ -30,9 +30,9 @@ from tourillon.core.ports import Telemetry, TelemetryProvider
 from tourillon.core.ports.storage import StorageProvider
 from tourillon.core.probe.detector import FailureDetectorProvider
 from tourillon.core.services.ae import AeService
+from tourillon.core.services.diagnostic import AeDiagnostics
 from tourillon.core.services.gossip import GossipService
-from tourillon.core.services.lifecycle import NodeLifecycle
-from tourillon.core.services.membership import MembershipOperation
+from tourillon.core.services.lifecycle import MembershipOperation, NodeLifecycle
 from tourillon.core.services.status import NodeStatusReporter
 from tourillon.core.services.storage import StorageService
 from tourillon.core.spaces.hashspace import HashSpace
@@ -132,6 +132,13 @@ class Manager:
             clock=self._clock,
             repair_concurrency=config.placement.repair.concurrency,
         )
+        self._diagnostics = AeDiagnostics(
+            node_id=config.node.id,
+            tracker=self._lifecycle.ae_reconciler.tracker,
+            topology=self._topologymgr,
+            local_store=self._local_store,
+            caller=Caller(self._peer_pool, serializer),
+        )
         self._ae = AeService(
             local_store=self._local_store,
             tracker=self._lifecycle.ae_reconciler.tracker,
@@ -173,6 +180,11 @@ class Manager:
     def ae(self) -> AeService:
         """Get the AE service."""
         return self._ae
+
+    @property
+    def diagnostics(self) -> AeDiagnostics:
+        """Get the read-only AE diagnostics service."""
+        return self._diagnostics
 
     async def start(self, seeds: list[str] | None = None) -> None:
         """Start the Tourillon daemon.

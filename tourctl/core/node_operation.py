@@ -64,6 +64,8 @@ class OperationOutput:
     text: str
     live: bool = False
     final: bool = False
+    # Dropped by writers that cannot refresh a line in place.
+    live_only: bool = False
 
 
 def _pending(title: str, address: str) -> str:

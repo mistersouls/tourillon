@@ -87,12 +87,19 @@ class ConsoleOutput:
     def progress(self, update: OperationOutput) -> None:
         line, transfer = update.text, update.live
 
+        if update.live_only and not self._styled:
+            return
+
         if self._transfer_line_active and not transfer:
             self._finish_transfer_line()
 
         parts = FormattedText(progress_parts(line))
 
-        if not line.startswith("  ") and self.needs_separator:
+        if (
+            not line.startswith("  ")
+            and self.needs_separator
+            and not self._transfer_line_active
+        ):
             parts.insert(0, ("", "\n"))
 
         if self._styled and transfer:

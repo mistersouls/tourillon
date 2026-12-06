@@ -125,6 +125,8 @@ def test_interactive_prompt_has_history_and_tab_completion() -> None:
         ("/node j", 7, ["oin "]),
         ("/node drain", 11, [" "]),
         ("/help node d", 12, ["rain"]),
+        ("/ae p", 5, ["artitions ", "artition "]),
+        ("/help ae p", 10, ["artitions", "artition"]),
         ("/unknown", 8, []),
     ],
 )
@@ -173,7 +175,17 @@ async def test_tab_completes_only_the_common_prefix_until_a_match_is_selected(
         (
             "/",
             None,
-            ["/put", "/get", "/delete", "/repair", "/node", "/help", "/exit", "/quit"],
+            [
+                "/put",
+                "/get",
+                "/delete",
+                "/repair",
+                "/node",
+                "/ae",
+                "/help",
+                "/exit",
+                "/quit",
+            ],
         )
     ]
     assert result == expected
@@ -348,7 +360,7 @@ async def test_interactive_dispatch_handles_help_exit_and_context_options(
 
     assert await _dispatch_line(app, shell, "/help", output)
     assert capsys.readouterr().out == (
-        "\nInteractive commands: /put, /get, /delete, /repair, /node, /help, /exit\n\n"
+        "\nInteractive commands: /put, /get, /delete, /repair, /node, /ae, /help, /exit\n\n"
     )
 
     assert await _dispatch_line(app, shell, "/put --context other key value", output)
@@ -374,6 +386,9 @@ async def test_interactive_dispatch_handles_help_exit_and_context_options(
         ("/node", "Node lifecycle"),
         ("/node drain --help", "--wait"),
         ("/help node join", "--seeds"),
+        ("/ae", "Replica anti-entropy diagnostics"),
+        ("/ae partitions --help", "ADDRESS"),
+        ("/help ae partition", "PID"),
         ("/help node bogus", "Unknown help topic"),
         ("/node join", "ADDRESS"),
         ("/node drain x --tourconf=bad", "context is fixed"),

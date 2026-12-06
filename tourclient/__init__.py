@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from tourclient.client import TourClient, client
-from tourclient.core import KvService, ProbeService, StatusService
+from tourclient.core import AeService, KvService, ProbeService, StatusService
 from tourclient.core.services.registry import SERVICE_REGISTRY
 
 __all__ = [
@@ -21,6 +21,7 @@ __all__ = [
     "ProbeService",
     "StatusService",
     "KvService",
+    "AeService",
     "client",
     "SERVICE_REGISTRY",
 ]

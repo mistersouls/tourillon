@@ -42,8 +42,11 @@ from tourillon.core.models.state import NodeState
 from tourillon.core.partition.partitioner import Partitioner
 from tourillon.core.peer.pool import PeerPool
 from tourillon.core.probe.detector import FailureDetectorProvider
-from tourillon.core.services.lifecycle import DRAIN_SEED_LIMIT, NodeLifecycle
-from tourillon.core.services.membership import MembershipOperation
+from tourillon.core.services.lifecycle import (
+    DRAIN_SEED_LIMIT,
+    MembershipOperation,
+    NodeLifecycle,
+)
 from tourillon.core.spaces.hashspace import HashSpace
 from tourillon.core.telemetry import build_noop_telemetry
 from tourillon.core.transports.dispatcher import Dispatcher

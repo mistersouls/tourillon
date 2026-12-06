@@ -1,0 +1,223 @@
+# Copyright 2026 Tourillon Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from types import SimpleNamespace
+
+import pytest
+
+from tourillon.core.models.ae import RootsResponse
+from tourillon.core.services.diagnostic import AeDiagnostics
+from tourillon.core.storage.cell import DigestCell
+from tourlib.models.ae import PartitionRequest, PartitionsRequest
+
+pytestmark = pytest.mark.tourillon
+
+
+class _View:
+    def __init__(self, total: int, replicas: dict[int, tuple[str, ...]]) -> None:
+        self.replicas = tuple(replicas.get(pid, ()) for pid in range(total))
+
+    def hash(self, pids: list[int]) -> bytes:
+        return bytes(16)
+
+
+class _Store:
+    retention_versions = 2
+
+    async def roots(self, pids: list[int]) -> dict[int, DigestCell]:
+        return {pid: DigestCell() for pid in pids}
+
+
+class _Caller:
+    def __init__(
+        self,
+        roots: dict[str, dict[int, bytes]] | None = None,
+        failures: dict[str, Exception] | None = None,
+    ) -> None:
+        self.roots = roots or {}
+        self.failures = failures or {}
+        self.calls: list[tuple[str, tuple[int, ...]]] = []
+
+    async def rpc(self, peer, kind, request):
+        assert kind == "ae.roots"
+        pids = request.scope.pids
+        self.calls.append((peer, pids))
+
+        if peer in self.failures:
+            raise self.failures[peer]
+
+        diffs = [
+            [pid, self.roots[peer][pid]]
+            for pid in pids
+            if pid in self.roots.get(peer, {})
+        ]
+        return RootsResponse(tuple((pid, cell) for pid, cell in diffs)).to_dict()
+
+
+class _Topology:
+    def __init__(self, nodes: set[str]) -> None:
+        self._nodes = nodes
+
+    async def snapshot(self):
+        return SimpleNamespace(
+            registry=SimpleNamespace(
+                get=lambda node_id: node_id if node_id in self._nodes else None
+            )
+        )
+
+
+def _service(
+    replicas: dict[int, tuple[str, ...]],
+    caller: _Caller,
+    *,
+    total: int = 64,
+    nodes: set[str] | None = None,
+) -> AeDiagnostics:
+    return AeDiagnostics(
+        "observer",
+        SimpleNamespace(view=_View(total, replicas)),
+        _Topology(nodes or {"node-2", "node-3", "observer"}),
+        _Store(),
+        caller,
+    )
+
+
+async def test_list_includes_data_on_any_expected_replica_not_observer() -> None:
+    nonempty = DigestCell(count=1, digest=0).to_bytes()
+    caller = _Caller(roots={"node-3": {42: nonempty}})
+    service = _service({42: ("node-2", "node-3")}, caller)
+
+    page = await service.partitions(PartitionsRequest(first=42, last=42))
+
+    assert [entry.pid for entry in page.partitions] == [42]
+    assert page.observer == "observer"
+    assert [item.node_id for item in page.partitions[0].replicas] == [
+        "node-2",
+        "node-3",
+    ]
+    assert page.partitions[0].replicas[0].empty is True
+    assert page.partitions[0].replicas[1].empty is False
+    assert {peer for peer, _ in caller.calls} == {"node-2", "node-3"}
+    assert "observer" not in {peer for peer, _ in caller.calls}
+
+
+async def test_all_includes_empty_partition_and_detail_is_always_returned() -> None:
+    service = _service({42: ("node-2", "node-3")}, _Caller())
+
+    listed = await service.partitions(PartitionsRequest(all=True, first=42, last=42))
+    detailed = await service.partition(PartitionRequest(42))
+
+    assert [item.pid for item in listed.partitions] == [42]
+    assert detailed.partition.pid == 42
+    assert detailed.incomplete is False
+    assert all(item.empty is True for item in listed.partitions[0].replicas)
+
+
+async def test_unavailable_replica_is_unknown_not_empty() -> None:
+    nonempty = DigestCell(count=1, digest=4).to_bytes()
+    caller = _Caller(
+        roots={"node-3": {42: nonempty}},
+        failures={"node-2": TimeoutError()},
+    )
+    service = _service({42: ("node-2", "node-3")}, caller)
+
+    page = await service.partitions(PartitionsRequest(first=42, last=42))
+
+    assert [entry.pid for entry in page.partitions] == [42]
+    assert page.partitions[0].replicas[0].root is None
+    assert page.partitions[0].replicas[0].error == "timeout"
+    assert page.partitions[0].replicas[1].empty is False
+    assert page.incomplete
+
+
+async def test_empty_default_page_reports_incomplete_peer_observation() -> None:
+    caller = _Caller(failures={"node-2": TimeoutError()})
+    service = _service({42: ("node-2", "node-3")}, caller)
+
+    page = await service.partitions(PartitionsRequest(first=42, last=42))
+
+    assert page.partitions == ()
+    assert page.incomplete
+    assert page.scanned == 1
+    assert page.cursor is None
+
+
+async def test_cursor_applies_after_pid_and_limit_counts_returned_partitions() -> None:
+    nonempty = DigestCell(count=1, digest=9).to_bytes()
+    caller = _Caller(
+        roots={
+            "node-2": {pid: nonempty for pid in range(6)},
+            "node-3": {pid: nonempty for pid in range(6)},
+        }
+    )
+    service = _service({pid: ("node-2", "node-3") for pid in range(6)}, caller, total=6)
+
+    page = await service.partitions(
+        PartitionsRequest(limit=2, cursor=1, first=0, last=5)
+    )
+
+    assert [entry.pid for entry in page.partitions] == [2, 3]
+    assert page.scanned == 2
+    assert page.cursor == 3
+    assert page.partition_count == 6
+
+
+async def test_owned_filter_excludes_observer_when_not_an_expected_replica() -> None:
+    caller = _Caller()
+    service = _service({42: ("node-2", "node-3")}, caller)
+
+    page = await service.partitions(
+        PartitionsRequest(all=True, owned="observer", first=42, last=42)
+    )
+
+    assert page.partitions == ()
+    assert page.scanned == 1
+    assert caller.calls == []
+
+
+async def test_owner_must_exist_in_observer_topology() -> None:
+    service = _service({42: ("node-2",)}, _Caller())
+
+    with pytest.raises(ValueError, match="unknown node"):
+        await service.partitions(PartitionsRequest(owned="missing", first=42, last=42))
+
+
+async def test_partition_scan_has_a_work_budget_and_resumable_cursor() -> None:
+    service = _service({}, _Caller(), total=5000)
+
+    page = await service.partitions(PartitionsRequest())
+
+    assert page.partitions == ()
+    assert page.scanned == 4096
+    assert page.cursor == 4095
+    assert page.partition_count == 5000
+
+
+async def test_partition_reports_timeout_as_an_incomplete_detail() -> None:
+    service = _service(
+        {42: ("node-2", "node-3")},
+        _Caller(failures={"node-2": TimeoutError(), "node-3": TimeoutError()}),
+    )
+
+    detail = await service.partition(PartitionRequest(42))
+
+    assert detail.incomplete
+    assert all(replica.error == "timeout" for replica in detail.partition.replicas)
+
+
+async def test_partition_rejects_unknown_partition() -> None:
+    service = _service({}, _Caller(), total=8)
+
+    with pytest.raises(ValueError, match="unknown partition: 8"):
+        await service.partition(PartitionRequest(8))

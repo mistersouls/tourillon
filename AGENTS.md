@@ -184,7 +184,9 @@ Rules:
 4. the registry entry in `tourclient/core/services/registry.py` (including `supported_endpoints`).
 
 Current endpoint matrix: `probe` → client+peer, `kv` → client+peer, `node` → peer, `status` → peer.
-Purely internal kinds (`gossip.*`, `replication.*`, `ae.*`) intentionally have **no** client service.
+Purely internal kinds (`gossip.*`, `replication.*`, and AE synchronization
+operations) intentionally have **no** client service. Operator-facing AE
+diagnostics (`ae.partitions` and `ae.partition`) use the peer-only `ae` service.
 
 ### Storage
 

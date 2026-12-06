@@ -102,6 +102,60 @@ def running(journey: Journey) -> None:
     wait_for(lambda: journey.ready(node), "A ready on both mTLS endpoints", timeout=30)
 
 
+@when("I list and inspect partition zero through the observer")
+def inspect_partition(journey: Journey) -> None:
+    node = journey.nodes["A"]
+    listing = journey.ctl_result(
+        node,
+        "ae",
+        "partitions",
+        node.peer,
+        "--all",
+        "--limit",
+        "1",
+    )
+    assert listing.returncode == 0, listing.stdout + listing.stderr
+    journey.observations["partition-list"] = listing.stdout
+
+    detail = journey.ctl_result(node, "ae", "partition", node.peer, "0")
+    assert detail.returncode == 0, detail.stdout + detail.stderr
+    journey.observations["partition-detail"] = detail.stdout
+
+    auto_page = journey.ctl_result(
+        node,
+        "ae",
+        "partitions",
+        node.peer,
+        "--limit",
+        "1",
+        "--range",
+        "0:5000",
+    )
+    assert auto_page.returncode == 0, auto_page.stdout + auto_page.stderr
+    journey.observations["partition-auto-page"] = auto_page.stdout
+
+
+@then("the partition list includes empty partition zero")
+def empty_partition_listed(journey: Journey) -> None:
+    output = journey.observations["partition-list"]
+    assert re.search(r"^Partition\s+Reference root\s+Replicas$", output, re.MULTILINE)
+    assert re.search(r"^0\s+empty\s+", output, re.MULTILINE)
+
+
+@then("the partition detail reports its single replica as not comparable")
+def empty_partition_detail(journey: Journey) -> None:
+    output = journey.observations["partition-detail"]
+    assert "Result:     not comparable" in output
+    assert re.search(r"^Replica\s+Root\s+Vs reference$", output, re.MULTILINE)
+    assert re.search(r"^A\s+empty\s+reference$", output, re.MULTILINE)
+
+    auto_page = journey.observations["partition-auto-page"]
+    assert "0 partitions displayed · 5,001 scanned" in auto_page
+    assert "next cursor" not in auto_page
+    assert "Partition scan" not in auto_page
+    assert "next cursor" not in auto_page
+
+
 @given("reference data written before any other node joins")
 def references(journey: Journey) -> None:
     for index in range(12):

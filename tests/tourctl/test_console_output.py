@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import re
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from unittest.mock import AsyncMock
@@ -30,11 +31,18 @@ from tourclient import KvService
 from tourctl.bootstrap.console_output import ConsoleOutput
 from tourctl.bootstrap.main import main
 from tourctl.bootstrap.terminal import progress_writer, terminal_result
+from tourctl.core.ae import render_page, render_partition
 from tourctl.core.interactive import UNKNOWN_RESULT, SessionNotice
 from tourctl.core.kv import use_kv_service
 from tourctl.core.node_operation import OperationOutput
 from tourctl.core.render import render_json
 from tourctl.core.status import render_status
+from tourlib.models.ae import (
+    PartitionDetail,
+    PartitionRoots,
+    PartitionsPage,
+    ReplicaRoot,
+)
 
 pytestmark = pytest.mark.tourctl
 
@@ -217,6 +225,103 @@ def test_node_status_emphasizes_titles_and_labels_but_not_node_data(
 
     for value in ("observed at", "node-2", "131,072", "0 – 24,575", "READY"):
         assert not result.get_style_at_offset(console, result.plain.index(value))
+
+
+@pytest.mark.parametrize("detail", [False, True])
+def test_ae_partition_report_emphasizes_its_title_not_its_cells(
+    detail: bool, terminal: TerminalStream
+) -> None:
+    root = bytes(7) + b"\x01" + bytes(16)
+    replicas = (ReplicaRoot("node-1", root), ReplicaRoot("node-2", root))
+    page = PartitionsPage(
+        "node-1", (PartitionRoots(42, replicas),), None, 1, False, 65536
+    )
+    if detail:
+        report = render_partition(PartitionDetail("node-1", page.partitions[0]))
+    else:
+        report = render_page(page)
+
+    with redirect_stdout(terminal):
+        result = terminal_result(report)
+
+    assert isinstance(result, Text)
+    console = Console()
+    title = "AE partition 42" if detail else "AE partitions"
+    style = result.get_style_at_offset(console, result.plain.index(title))
+    assert style.bold and style.color is None
+
+    for value in ("node-1", "Replica" if detail else "Partition", "match"):
+        assert not result.get_style_at_offset(console, result.plain.index(value))
+
+
+@pytest.mark.parametrize("interactive", [False, True])
+def test_ae_partition_summary_highlights_counts_but_not_cursor(
+    interactive: bool, terminal: TerminalStream
+) -> None:
+    report = render_page(PartitionsPage("node-1", (), 41, 42, True, 65536))
+    vt = Vt100_Output(terminal, lambda: Size(rows=24, columns=100), term="xterm")
+
+    with redirect_stdout(terminal), create_app_session(output=vt):
+        if interactive:
+            ConsoleOutput().result(report)
+        else:
+            Console(file=terminal).print(terminal_result(report))
+
+    text = Text.from_ansi(terminal.getvalue().replace("\r\n", "\n"))
+    console = Console()
+    for value in ("0 partitions displayed", "42 scanned"):
+        style = text.get_style_at_offset(console, text.plain.index(value))
+        assert style.bold and style.color is not None
+        assert style.color.number == Color.parse("green").number
+
+    for value in ("next cursor: 41", "incomplete observations"):
+        assert not text.get_style_at_offset(console, text.plain.index(value))
+
+
+@pytest.mark.parametrize("interactive", [False, True])
+def test_live_only_progress_is_dropped_when_the_line_cannot_refresh(
+    interactive: bool,
+) -> None:
+    stream = StringIO()
+
+    with redirect_stdout(stream):
+        output = ConsoleOutput()
+        progress = output.progress if interactive else progress_writer.get()
+        progress(OperationOutput("Partition scan · 1 / 2", live=True, live_only=True))
+
+    assert stream.getvalue() == ""
+
+
+@pytest.mark.parametrize("interactive", [False, True])
+def test_partition_scan_progress_refreshes_one_bold_line(
+    interactive: bool, terminal: TerminalStream
+) -> None:
+    vt = Vt100_Output(terminal, lambda: Size(rows=24, columns=100), term="xterm")
+
+    with redirect_stdout(terminal), create_app_session(output=vt):
+        output = ConsoleOutput()
+        output.needs_separator = True
+        progress = output.progress if interactive else progress_writer.get()
+
+        for scanned in ("4,096", "8,192"):
+            progress(
+                OperationOutput(
+                    f"Partition scan · {scanned} / 8,192 scanned",
+                    live=True,
+                    live_only=True,
+                )
+            )
+
+        if interactive:
+            output.result("AE partitions · observer: node-1")
+
+    raw = terminal.getvalue().replace("\r\n", "\n")
+    rendered = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", raw)
+    first = rendered.index("Partition scan · 4,096")
+    second = rendered.index("Partition scan · 8,192")
+    assert "\n" not in rendered[first:second]
+    assert re.search(r"\x1b\[[0-9;]*1mPartition scan\x1b\[0m · 8,192", raw)
+    assert not interactive or "8,192 scanned\n\nAE partitions" in rendered
 
 
 def test_live_transfer_replaces_one_terminal_line_and_finishes_before_result(

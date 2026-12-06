@@ -13,9 +13,11 @@
 # limitations under the License.
 
 import os
+import re
 import sys
 from collections.abc import Callable, Iterable, Iterator
 from contextvars import ContextVar
+from functools import partial
 from typing import TextIO
 
 from cyclopts.exceptions import CycloptsError
@@ -26,6 +28,8 @@ from tourctl.core.kv import LABEL_WIDTH
 from tourctl.core.node_operation import PROGRESS_LABEL_WIDTH, OperationOutput
 from tourctl.core.render import JsonDocument
 from tourctl.core.status import STATUS_LABEL_WIDTH
+
+_PAGE_SUMMARY = re.compile(r"\d+ partitions displayed · [\d,]+ scanned")
 
 
 def supports_style(stream: TextIO) -> bool:
@@ -92,6 +96,9 @@ def _finish_progress_line() -> None:
 def _write_progress(update: OperationOutput) -> None:
     message, transfer = update.text, update.live
 
+    if update.live_only and not sys.stdout.isatty():
+        return
+
     if _progress_line_active.get() and not transfer:
         _finish_progress_line()
 
@@ -128,19 +135,39 @@ def _report_rows(lines: list[str]) -> Iterator[tuple[str, str]]:
             yield "", line
 
 
+def _partition_parts(line: str, *, success: str) -> Iterator[tuple[str, str]]:
+    summary = _PAGE_SUMMARY.match(line)
+    if summary is None:
+        yield "", line
+        return
+
+    yield success, summary.group()
+    yield "", line[summary.end() :]
+
+
+def _titled_parts(
+    title: str,
+    lines: list[str],
+    rows: Callable[[str], Iterable[tuple[str, str]]],
+) -> Iterator[tuple[str, str]]:
+    label, separator, detail = title.partition(" · ")
+    yield "bold", label
+    yield "", separator + detail
+
+    for line in lines:
+        yield "", "\n"
+        yield from rows(line)
+
+
 def report_parts(message: str, *, success: str) -> Iterator[tuple[str, str]]:
     """Separate display labels from literal values for both terminal renderers."""
     title, *lines = message.split("\n")
 
     if title.startswith("Node status · "):
-        label, separator, observed = title.partition(" · ")
-        yield "bold", label
-        yield "", separator + observed
-
-        for line in lines:
-            yield "", "\n"
-            yield from _status_parts(line)
-
+        yield from _titled_parts(title, lines, _status_parts)
+    elif title.startswith("AE partition"):
+        rows = partial(_partition_parts, success=success)
+        yield from _titled_parts(title, lines, rows)
     elif title in {
         "Written",
         "Found",

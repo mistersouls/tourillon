@@ -33,6 +33,12 @@ def test_service_registry_contains_kv() -> None:
     assert "kv" in SERVICE_REGISTRY
 
 
+def test_service_registry_contains_peer_ae_diagnostics() -> None:
+    registration = SERVICE_REGISTRY["ae"]
+    assert registration.name == "ae"
+    assert registration.supported_endpoints == frozenset({"peer"})
+
+
 def test_service_registry_getitem_returns_probe_registration() -> None:
     """ServiceRegistry.__getitem__ must return the probe registration."""
     registration = SERVICE_REGISTRY["probe"]
@@ -118,6 +124,12 @@ def test_validate_service_endpoint_allows_status_on_peer() -> None:
     from tourclient.core.services.registry import validate_service_endpoint
 
     validate_service_endpoint("status", "peer")
+
+
+def test_validate_service_endpoint_allows_ae_diagnostics_on_peer() -> None:
+    from tourclient.core.services.registry import validate_service_endpoint
+
+    validate_service_endpoint("ae", "peer")
 
 
 def test_validate_service_endpoint_rejects_status_on_client() -> None:

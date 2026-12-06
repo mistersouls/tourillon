@@ -1,0 +1,114 @@
+# Copyright 2026 Tourillon Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import pytest
+
+from tourlib.exceptions import ValidationError
+from tourlib.models.ae import (
+    MAX_PARTITION_PAGE,
+    PartitionDetail,
+    PartitionRequest,
+    PartitionRoots,
+    PartitionsPage,
+    PartitionsRequest,
+    ReplicaRoot,
+)
+
+pytestmark = pytest.mark.tourlib
+
+
+def test_partitions_models_round_trip_with_complete_root_bytes() -> None:
+    root = bytes(7) + b"\x01" + bytes(16)
+    page = PartitionsPage(
+        "observer",
+        (PartitionRoots(42, (ReplicaRoot("node-2", root),)),),
+        41,
+        43,
+        False,
+        65536,
+    )
+
+    decoded = PartitionsPage.from_dict(page.to_dict())
+
+    assert decoded == page
+    assert decoded.partitions[0].replicas[0].empty is False
+    assert decoded.partitions[0].replicas[0].count == 1
+    assert (
+        PartitionsRequest.from_dict(PartitionsRequest().to_dict())
+        == PartitionsRequest()
+    )
+    assert PartitionRequest.from_dict(
+        PartitionRequest(42).to_dict()
+    ) == PartitionRequest(42)
+    detail = PartitionDetail("observer", page.partitions[0])
+    assert PartitionDetail.from_dict(detail.to_dict()) == detail
+    assert detail.incomplete is False
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"limit": 0},
+        {"limit": MAX_PARTITION_PAGE + 1},
+        {"cursor": True},
+        {"first": 1},
+        {"first": 5, "last": 4},
+        {"pid": 42},
+    ],
+)
+def test_partitions_request_rejects_invalid_filters(values: dict[str, object]) -> None:
+    with pytest.raises((TypeError, ValueError, ValidationError)):
+        PartitionsRequest(**values)
+
+
+@pytest.mark.parametrize("pid", [True, -1])
+def test_partition_request_rejects_invalid_pid(pid: int) -> None:
+    with pytest.raises((TypeError, ValueError, ValidationError)):
+        PartitionRequest(pid)
+
+
+def test_partition_detail_derives_incomplete_from_replica_errors() -> None:
+    detail = PartitionDetail(
+        "observer",
+        PartitionRoots(42, (ReplicaRoot("node-2", None, "timeout"),)),
+    )
+
+    assert detail.incomplete
+
+
+@pytest.mark.parametrize(
+    ("root", "error"),
+    [
+        (None, None),
+        (bytes(23), None),
+        (bytes(24), "timeout"),
+        (bytes(24), "offline"),
+    ],
+)
+def test_replica_root_rejects_ambiguous_or_malformed_observation(
+    root: bytes | None, error: str | None
+) -> None:
+    with pytest.raises(ValueError):
+        ReplicaRoot("node-2", root, error)
+
+
+@pytest.mark.parametrize(
+    ("cursor", "partition_count"),
+    [(None, 0), (8, 8), (9, 8)],
+)
+def test_partitions_page_rejects_cursor_outside_partition_count(
+    cursor: int | None, partition_count: int
+) -> None:
+    with pytest.raises(ValueError):
+        PartitionsPage("observer", (), cursor, 1, False, partition_count)

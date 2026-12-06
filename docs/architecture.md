@@ -243,6 +243,15 @@ before becoming `READY`; drain waits for `sync_out` before publishing `IDLE`.
 Push rejects an entire batch if a record is not an owned version or its
 address hashes outside the scoped partition. Pull likewise refuses foreign
 records rather than applying them.
+
+The peer-only `ae` service exposes read-only operator diagnostics through
+separate `ae.partitions` and `ae.partition` operations.
+The observer uses its local replica view and the existing `ae.roots` exchange
+to report partition roots; it does not alter reconciliation or repair state.
+`tourctl ae partitions` follows returned cursors until its result limit, the
+end of the range or its 60-second client-side scan budget.
+`tourctl ae partition` requests one partition directly and returns a detail
+response rather than a one-entry page.
 `tourctl node join <peer-address>` and `tourctl node drain <peer-address>` use
 peer RPC. Without `--wait`, acceptance confirms only that the operation was
 started. With `--wait`, a single RPC streams acceptance, observed milestones
@@ -362,7 +371,9 @@ Handlers are async generators registered once per kind on the peer or client dis
 | `node` | peer | `node.join`, `node.drain` (RPC event streams ending at admission or completion) |
 | `status` | peer | `node.status` → `node.status.accept` (one report for the target node) |
 
-`gossip.*`, `replication.*` and `ae.*` are internal to the cluster and deliberately have no client service.
+`gossip.*`, `replication.*` and AE synchronization operations are internal to
+the cluster and deliberately have no client service. The operator-facing
+`ae.partitions` and `ae.partition` diagnostics use the peer-only `ae` service.
 
 `tourctl` builds on those services with cyclopts commands (`probe ping`, `node status`, `node join`, `node drain`, `put`, `get`, `delete`, `repair`). Running it without a command in a terminal opens an interactive console. `/put`, `/get`, `/delete` and `/repair` reuse a client session, report the responding node id, and reconnect without replaying a failed request. `/node join`, `/node drain` and `/node status` require an explicit peer address. They open a separate peer connection on demand, reuse it for that address, and close it before switching targets. They do not require a healthy KV connection. In-session prompt history supports arrow navigation and Ctrl+R search, while Tab completes slash commands and `/help` topics. Script commands keep their one-command session. Commands stay thin; rendering and error mapping live in `tourctl/core/`, which translates configuration, TLS/connectivity and protocol failures into actionable `SystemExit` messages instead of tracebacks.
 If several completions match, Tab inserts only their common prefix and shows the choices. Type another letter to narrow the list, or select with the arrow keys and accept with Tab. A completed command gets a trailing space if it takes an argument; `/exit`, `/quit` and completed `/help` topics do not.

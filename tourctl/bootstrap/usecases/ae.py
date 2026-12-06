@@ -1,0 +1,107 @@
+# Copyright 2026 Tourillon Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+from cyclopts import App
+
+from tourctl.bootstrap.terminal import _finish_progress_line, progress_writer
+from tourctl.bootstrap.usecases.common import GlobalOptions
+from tourctl.core.ae import inspect_partition, inspect_partitions, parse_range
+from tourlib.models.ae import PartitionRequest, PartitionsRequest
+
+ae_app = App(name="ae", help="Replica anti-entropy diagnostics.")
+
+
+@ae_app.command(name="partitions")
+async def partitions(
+    address: str,
+    *,
+    all: bool = False,
+    limit: int = 20,
+    cursor: int | None = None,
+    owned: str | None = None,
+    range: str | None = None,
+    json: bool = False,
+    opts: GlobalOptions | None = None,
+) -> str:
+    """List non-empty partitions from an observer's replica view.
+
+    :param address: Peer address of the observer node.
+    :param all: Include partitions with empty roots.
+    :param limit: Maximum number of partitions returned.
+    :param cursor: Resume after this partition ID.
+    :param owned: Keep partitions for which this node is a replica.
+    :param range: Inclusive partition range in FROM:TO format.
+    :param json: Print complete roots as JSON.
+    :param opts: Client configuration and context.
+    """
+    opts = opts or GlobalOptions()
+
+    try:
+        first, last = parse_range(range)
+        request = PartitionsRequest(
+            all=all,
+            limit=limit,
+            cursor=cursor,
+            owned=owned,
+            first=first,
+            last=last,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+
+    progress = None if json else progress_writer.get()
+
+    try:
+        return await inspect_partitions(
+            address,
+            request,
+            as_json=json,
+            tourconf=opts.tourconf,
+            context_name=opts.context,
+            progress=progress,
+        )
+    finally:
+        # asyncio.run isolates this context from the one-shot result renderer.
+        _finish_progress_line()
+
+
+@ae_app.command(name="partition")
+async def partition(
+    address: str,
+    pid: int,
+    *,
+    json: bool = False,
+    opts: GlobalOptions | None = None,
+) -> str:
+    """Show every expected replica root for one partition.
+
+    :param address: Peer address of the observer node.
+    :param pid: Partition ID to inspect.
+    :param json: Print complete roots as JSON.
+    :param opts: Client configuration and context.
+    """
+    opts = opts or GlobalOptions()
+
+    try:
+        request = PartitionRequest(pid=pid)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+
+    return await inspect_partition(
+        address,
+        request,
+        as_json=json,
+        tourconf=opts.tourconf,
+        context_name=opts.context,
+    )

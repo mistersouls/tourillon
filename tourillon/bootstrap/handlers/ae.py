@@ -26,8 +26,53 @@ from tourillon.core.models.ae import (
 )
 from tourlib.envelope import Envelope
 from tourlib.handle import DictReplier, MalformedError
+from tourlib.models.ae import PartitionRequest, PartitionsRequest
 
 dispatcher = peer_dispatcher()
+
+
+@dispatcher.on("ae.partitions")
+async def partitions(request: Envelope) -> AsyncIterator[Envelope]:
+    manager = get_manager()
+    replier = DictReplier(manager.serializer, request)
+
+    try:
+        page = await manager.diagnostics.partitions(replier.decode(PartitionsRequest))
+        yield replier.reply("ae.partitions.accept", page)
+    except MalformedError as exc:
+        yield replier.reply(
+            "ae.partitions.reject",
+            AntiEntropyRejectError(AntiEntropyRejectError.INVALID, str(exc)),
+        )
+    except AntiEntropyRejectError as exc:
+        yield replier.reply("ae.partitions.reject", exc)
+    except ValueError as exc:
+        yield replier.reply(
+            "ae.partitions.reject",
+            AntiEntropyRejectError(AntiEntropyRejectError.INVALID, str(exc)),
+        )
+
+
+@dispatcher.on("ae.partition")
+async def partition(request: Envelope) -> AsyncIterator[Envelope]:
+    manager = get_manager()
+    replier = DictReplier(manager.serializer, request)
+
+    try:
+        detail = await manager.diagnostics.partition(replier.decode(PartitionRequest))
+        yield replier.reply("ae.partition.accept", detail)
+    except MalformedError as exc:
+        yield replier.reply(
+            "ae.partition.reject",
+            AntiEntropyRejectError(AntiEntropyRejectError.INVALID, str(exc)),
+        )
+    except AntiEntropyRejectError as exc:
+        yield replier.reply("ae.partition.reject", exc)
+    except ValueError as exc:
+        yield replier.reply(
+            "ae.partition.reject",
+            AntiEntropyRejectError(AntiEntropyRejectError.INVALID, str(exc)),
+        )
 
 
 @dispatcher.on("ae.roots")

@@ -40,8 +40,9 @@ from tourctl.bootstrap.terminal import progress_writer
 from tourctl.core.interactive import InteractiveClientSession
 from tourctl.core.peer import peer_session
 
-_INTERACTIVE_COMMANDS = ("put", "get", "delete", "repair", "node")
+_INTERACTIVE_COMMANDS = ("put", "get", "delete", "repair", "node", "ae")
 _NODE_COMMANDS = ("join", "drain", "status")
+_AE_COMMANDS = ("partitions", "partition")
 _COMMANDS_WITH_ARGUMENTS = (*(f"/{name}" for name in _INTERACTIVE_COMMANDS), "/help")
 _PROMPT_COMMANDS = (*_COMMANDS_WITH_ARGUMENTS, "/exit", "/quit")
 
@@ -157,9 +158,13 @@ def _completion_context(line: str) -> tuple[str, Sequence[str], Sequence[str]]:
     if nested:
         return nested[2], _NODE_COMMANDS, () if nested[1] else _NODE_COMMANDS
 
+    nested = re.fullmatch(r"/(help\s+)?ae\s+(\S*)", line)
+    if nested:
+        return nested[2], _AE_COMMANDS, () if nested[1] else _AE_COMMANDS
+
     topic = re.fullmatch(r"/help\s+(\S*)", line)
     if topic:
-        return topic[1], _INTERACTIVE_COMMANDS, ("node",)
+        return topic[1], _INTERACTIVE_COMMANDS, ("node", "ae")
 
     return line, _PROMPT_COMMANDS, _COMMANDS_WITH_ARGUMENTS
 
@@ -239,16 +244,16 @@ async def _show_help(
 ) -> bool:
     if not arguments:
         output.message(
-            "Interactive commands: /put, /get, /delete, /repair, /node, /help, /exit"
+            "Interactive commands: /put, /get, /delete, /repair, /node, /ae, /help, /exit"
         )
         return True
     root, *subcommand = arguments
     if root not in _INTERACTIVE_COMMANDS or (
         subcommand
         and (
-            root != "node"
+            root not in ("node", "ae")
             or len(subcommand) != 1
-            or subcommand[0] not in _NODE_COMMANDS
+            or subcommand[0] not in (_NODE_COMMANDS if root == "node" else _AE_COMMANDS)
         )
     ):
         output.error("Unknown help topic. Use /help to list commands.")
@@ -269,6 +274,8 @@ def _has_context_option(arguments: Sequence[str]) -> bool:
 def _help_path(name: str, tokens: list[str]) -> str:
     if name == "node" and len(tokens) > 1 and tokens[1] in _NODE_COMMANDS:
         return f"node {tokens[1]}"
+    if name == "ae" and len(tokens) > 1 and tokens[1] in _AE_COMMANDS:
+        return f"ae {tokens[1]}"
     return name
 
 
@@ -291,7 +298,7 @@ async def _run_command(
     output: ConsoleOutput,
 ) -> None:
     try:
-        if command_name == "node" and len(tokens) == 1:
+        if command_name in ("node", "ae") and len(tokens) == 1:
             tokens = [*tokens, "--help"]
 
         command, bound, _ = app.parse_args(
@@ -305,7 +312,7 @@ async def _run_command(
             output.help(app, _help_path(command_name, tokens))
             return
 
-        if command_name == "node":
+        if command_name in ("node", "ae"):
             result = await _run_peer_command(command, bound, output)
         else:
             result = await shell.execute(command, bound, command_name)

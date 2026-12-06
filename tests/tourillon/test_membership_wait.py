@@ -27,7 +27,7 @@ from tourillon.core.ae.goal import Goal
 from tourillon.core.manager import Manager
 from tourillon.core.models.member import Member, MemberPhase
 from tourillon.core.models.state import NodeState
-from tourillon.core.services.membership import MembershipOperation
+from tourillon.core.services.lifecycle import MembershipOperation
 from tourlib.envelope import Envelope, build_envelope, read_envelope
 from tourlib.models.node import NodeCompleted, NodeHeartbeat, NodeProgress, NodeStage
 

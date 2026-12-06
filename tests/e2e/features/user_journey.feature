@@ -32,6 +32,12 @@ Feature: Operate a real Tourillon database through its command-line tools
     When I stop and restart the node using the same configuration and storage
     Then the node retains its identity, ring tokens, surviving value and deletion
 
+  Scenario: Inspect empty partition roots through the operator commands
+    Given an authorized single-node database
+    When I list and inspect partition zero through the observer
+    Then the partition list includes empty partition zero
+    And the partition detail reports its single replica as not comparable
+
   Scenario: Drain a node after joining a cluster
     Given two ready nodes configured for immediate handoff
     And a value written through the node to drain
