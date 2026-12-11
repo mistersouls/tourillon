@@ -219,6 +219,29 @@ def empty_version_listed(journey: Journey) -> None:
     assert "No versions observed." in output
 
 
+@when("I list the first two virtual nodes through the observer")
+def list_first_vnodes(journey: Journey) -> None:
+    node = journey.nodes["A"]
+    result = journey.ctl_result(node, "membership", "vnodes", node.peer, "--limit", "2")
+    assert result.returncode == 0, result.stdout + result.stderr
+    journey.observations["vnodes"] = result.stdout
+
+
+@then("the token column shows both complete tokens in ring order")
+def verify_vnode_tokens(journey: Journey) -> None:
+    node = journey.nodes["A"]
+    args = ("membership", "vnodes", node.peer, "--limit", "1", "--json")
+    first = journey.ctl(node, *args)
+    assert first["observer"] == node.name and first["cursor"] == 1
+    second = journey.ctl(node, *args, "--cursor", str(first["cursor"]))
+    expected = [page["vnodes"][0]["token"] for page in (first, second)]
+    tokens = re.findall(
+        r"^(0x[0-9a-f]{32})\s+", journey.observations["vnodes"], re.MULTILINE
+    )
+    assert tokens == expected and len(tokens) == 2
+    assert int(tokens[0], 16) < int(tokens[1], 16)
+
+
 @then("the version detail reports no matching versions")
 def empty_version_detail(journey: Journey) -> None:
     output = journey.observations["version-detail"]

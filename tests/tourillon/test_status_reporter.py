@@ -28,6 +28,7 @@ from tourillon.core.services.status import NodeStatusReporter, _intervals
 from tourillon.core.spaces.hashspace import HashSpace
 from tourlib.models.members import MemberEntry, NodeListRequest
 from tourlib.models.status import Failure, ReplicaStatus, RingStatus
+from tourlib.models.vnodes import VNodeEntry, VNodesPage, VNodesRequest
 
 pytestmark = pytest.mark.tourillon
 
@@ -138,6 +139,36 @@ async def test_member_pages_use_registry_order_by_id_and_only_observe_returned_p
 
     empty = await reporter.list_members(NodeListRequest(2, "node-z"))
     assert empty.members == () and empty.cursor is None
+
+
+async def test_vnode_pages_preserve_token_width_and_arcs_across_page_boundaries() -> (
+    None
+):
+    topology = TopologyManager()
+    reporter = _reporter("node-a", topology)
+    assert await reporter.vnodes(VNodesRequest()) == VNodesPage("node-a", (), None)
+    await topology.apply_member(_member("node-b", ("0xf0",), MemberPhase.READY))
+    single = await reporter.vnodes(VNodesRequest())
+    assert single.vnodes == (VNodeEntry(f"0x{240:032x}", "node-b", 0, 15, 16),)
+
+    await topology.apply_member(
+        _member("node-a", ("0x21", "0x22"), MemberPhase.JOINING)
+    )
+    await topology.apply_member(_member("outside", ("0x12",), MemberPhase.IDLE))
+    first = await reporter.vnodes(VNodesRequest(limit=2))
+    assert first == VNodesPage(
+        "node-a",
+        (
+            VNodeEntry("0x00000000000000000000000000000021", "node-a", 15, 1, 3),
+            VNodeEntry("0x00000000000000000000000000000022", "node-a", None, None, 0),
+        ),
+        2,
+    )
+
+    last = await reporter.vnodes(VNodesRequest(2, first.cursor))
+    assert last == VNodesPage(
+        "node-a", (VNodeEntry(f"0x{240:032x}", "node-b", 2, 14, 13),), None
+    )
 
 
 async def test_status_reports_identity_replicated_pids_and_counters(

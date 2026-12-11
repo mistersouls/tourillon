@@ -370,6 +370,7 @@ Handlers are async generators registered once per kind on the peer or client dis
 | `probe` | client, peer | `probe.ping` → `probe.pong` |
 | `kv` | client, peer | `kv.put` / `kv.get` / `kv.delete` / `kv.repair` |
 | `node` | peer | `node.list` (one membership page); `node.join`, `node.drain` (RPC event streams ending at admission or completion) |
+| `membership` | peer | `membership.vnodes` (one page of the observer's sorted ring, with full 128-bit tokens and primary PID ranges) |
 | `status` | peer | `node.status` → `node.status.accept` (one report for the target node) |
 | `ae` | peer | `aediag.partitions`, `aediag.partition`, `aediag.buckets`, `aediag.bucket` |
 

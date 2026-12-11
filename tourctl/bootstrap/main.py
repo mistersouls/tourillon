@@ -24,6 +24,7 @@ from tourctl.bootstrap.terminal import (
 )
 from tourctl.bootstrap.usecases.ae import ae_app
 from tourctl.bootstrap.usecases.kv import delete, get, put, repair
+from tourctl.bootstrap.usecases.membership import membership_app
 from tourctl.bootstrap.usecases.node import node_app
 from tourctl.bootstrap.usecases.probe import probe_app
 
@@ -35,6 +36,7 @@ app = App(
 )
 app.command(probe_app, name="probe")
 app.command(node_app, name="node")
+app.command(membership_app, name="membership")
 app.command(ae_app, name="ae")
 app.command(put, name="put")
 app.command(get, name="get")

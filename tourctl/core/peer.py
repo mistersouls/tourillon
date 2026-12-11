@@ -19,7 +19,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Literal
 
-from tourclient import AeService, StatusService, TourClient, client
+from tourclient import AeService, MembershipService, StatusService, TourClient, client
 from tourclient.core.services.node import NodeService
 from tourclient.exception import UnknownServiceError
 from tourlib.exceptions import EnvelopeError
@@ -83,11 +83,11 @@ def status_command(address: str) -> str:
 
 @asynccontextmanager
 async def peer_service(
-    name: Literal["node", "status", "ae"],
+    name: Literal["node", "status", "ae", "membership"],
     address: str,
     tourconf: str | Path | None,
     context_name: str | None,
-) -> AsyncIterator[NodeService | StatusService | AeService]:
+) -> AsyncIterator[NodeService | StatusService | AeService | MembershipService]:
     if not address.strip():
         raise ValueError("A peer address is required.")
 
@@ -112,6 +112,7 @@ async def peer_service(
             "node": NodeService,
             "status": StatusService,
             "ae": AeService,
+            "membership": MembershipService,
         }[name]
         if not isinstance(service, expected):
             raise UnknownServiceError(f"Unknown service: {name}")

@@ -39,6 +39,11 @@ Feature: Operate a real Tourillon database through its command-line tools
     Then the partition list includes empty partition zero
     And the partition detail reports its single replica as not comparable
 
+  Scenario: Inspect complete ring tokens through the observer
+    Given an authorized single-node database
+    When I list the first two virtual nodes through the observer
+    Then the token column shows both complete tokens in ring order
+
   Scenario: Inspect bucket cells through the operator commands
     Given an authorized single-node database
     When I list and inspect an empty bucket through the observer

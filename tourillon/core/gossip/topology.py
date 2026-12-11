@@ -83,6 +83,11 @@ class TopologyManager:
     def generation(self) -> int:
         return self._generation
 
+    async def ring_snapshot(self) -> Ring:
+        """Retain the immutable ring without copying the membership registry."""
+        async with self._lock:
+            return self._ring
+
     async def snapshot(self) -> Topology:
         """Return an immutable Topology snapshot acquired under the lock."""
         async with self._lock:

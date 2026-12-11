@@ -18,6 +18,7 @@ from typing import Literal
 
 from tourclient.core.services.ae import AeService
 from tourclient.core.services.kv import KvService
+from tourclient.core.services.membership import MembershipService
 from tourclient.core.services.node import NodeService
 from tourclient.core.services.probe import ProbeService
 from tourclient.core.services.status import StatusService
@@ -25,7 +26,14 @@ from tourclient.core.transport import Transport
 from tourlib import Serializer
 
 # Service type alias for type hints
-ServiceType = ProbeService | StatusService | NodeService | KvService | AeService
+ServiceType = (
+    ProbeService
+    | StatusService
+    | NodeService
+    | KvService
+    | AeService
+    | MembershipService
+)
 
 
 @dataclass(frozen=True)
@@ -38,6 +46,11 @@ class ServiceRegistration:
 
 
 SERVICE_REGISTRY: dict[str, ServiceRegistration] = {
+    "membership": ServiceRegistration(
+        name="membership",
+        supported_endpoints=frozenset(["peer"]),
+        factory=MembershipService,
+    ),
     "probe": ServiceRegistration(
         name="probe",
         supported_endpoints=frozenset(["client", "peer"]),  # type: ignore[arg-type]

@@ -24,10 +24,11 @@ from tourillon.core.gossip.gossiper import Gossiper
 from tourillon.core.gossip.topology import Topology, TopologyManager
 from tourillon.core.models.member import Member
 from tourillon.core.models.state import NodeState
-from tourillon.core.partition.partitioner import Partitioner
+from tourillon.core.partition.partitioner import Partitioner, PartitionRange
 from tourillon.core.probe.detector import PeerFailureDetector
 from tourlib.models.members import MemberEntry, NodeListPage, NodeListRequest
 from tourlib.models.status import Failure, GossipStatus, NodeStatus, RingStatus
+from tourlib.models.vnodes import VNodeEntry, VNodesPage, VNodesRequest
 
 
 class NodeStatusReporter:
@@ -98,6 +99,32 @@ class NodeStatusReporter:
 
         return MemberEntry(
             member.node_id, member.peer_address, member.phase.name, probe, member.epoch
+        )
+
+    async def vnodes(self, request: VNodesRequest) -> VNodesPage:
+        ring = await self._topologymgr.ring_snapshot()
+        start = request.cursor or 0
+        stop = start + request.limit
+        entries = tuple(
+            self._vnode_entry(item)
+            for item in self._partitioner.ranges_for(ring, start=start, stop=stop)
+        )
+
+        return VNodesPage(self._node_id, entries, stop if stop < len(ring) else None)
+
+    def _vnode_entry(self, item: PartitionRange) -> VNodeEntry:
+        count = self._partitioner.arc_count(item.arc)
+        total = self._partitioner.total_partitions
+        first = last = None
+
+        if count == total:
+            first, last = 0, total - 1
+        elif item.arc is not None:
+            before, last = item.arc
+            first = (before + 1) % total
+
+        return VNodeEntry(
+            f"0x{item.owner.token:032x}", item.owner.node_id, first, last, count
         )
 
     def _ring(self, topology: Topology) -> RingStatus:

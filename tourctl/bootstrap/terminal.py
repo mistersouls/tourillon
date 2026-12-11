@@ -30,7 +30,7 @@ from tourctl.core.render import JsonDocument
 from tourctl.core.status import STATUS_LABEL_WIDTH
 
 _PAGE_SUMMARY = re.compile(
-    r"\d+ (?:partitions displayed · [\d,]+ scanned|(?:buckets|versions|members?) displayed)"
+    r"\d+ (?:partitions displayed · [\d,]+ scanned|(?:buckets|versions|members?|tokens?) displayed)"
 )
 
 
@@ -167,7 +167,9 @@ def report_parts(message: str, *, success: str) -> Iterator[tuple[str, str]]:
 
     if title.startswith("Node status · "):
         yield from _titled_parts(title, lines, _status_parts)
-    elif title.startswith(("AE partition", "AE bucket", "AE version", "Members · ")):
+    elif title.startswith(
+        ("AE partition", "AE bucket", "AE version", "Members · ", "Ring · ")
+    ):
         rows = partial(_page_parts, success=success)
         yield from _titled_parts(title, lines, rows)
     elif title in {

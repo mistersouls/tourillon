@@ -142,21 +142,23 @@ class Partitioner:
         end = ((pid + 1) * self._partition_step) % self._hashspace.max
         return LogicalPartition(pid=pid, start=start, end=end)
 
-    def ranges_for(self, ring: Ring) -> Iterator[PartitionRange]:
+    def ranges_for(
+        self, ring: Ring, *, start: int = 0, stop: int | None = None
+    ) -> Iterator[PartitionRange]:
+        """Yield primary arcs for a slice of the ring, using the actual predecessor."""
         n = len(ring)
-        if n == 0:
-            return
 
-        if n == 1:
-            vnode = ring[0]
-            pid = (self.pid_for_hash(vnode.token) - 1) % self._total_partitions
-            yield PartitionRange(owner=vnode, pred=vnode, arc=(pid, pid))
-            return
-
-        for i in range(n):
+        for i in range(start, min(stop, n) if stop is not None else n):
             pred = ring[i - 1]
             succ = ring[i]
-            yield PartitionRange(owner=succ, pred=pred, arc=self._arc_for(pred, succ))
+
+            if n == 1:
+                pid = (self.pid_for_hash(succ.token) - 1) % self._total_partitions
+                arc = (pid, pid)
+            else:
+                arc = self._arc_for(pred, succ)
+
+            yield PartitionRange(owner=succ, pred=pred, arc=arc)
 
     def segments_for(self, ring: Ring) -> Iterator[OwnerSegment]:
         """Yield owner segments sorted by ascending pid.
