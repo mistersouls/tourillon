@@ -31,6 +31,9 @@ from tourlib.models.ae import (
     PartitionsPage,
     PartitionsRequest,
     ReplicaRoot,
+    VersionRequest,
+    VersionsPage,
+    VersionsRequest,
 )
 
 pytestmark = pytest.mark.tourillon
@@ -65,6 +68,18 @@ class _Diagnostics:
     async def bucket(self, request: BucketRequest) -> BucketDetail:
         self.request = request
         return BucketDetail("observer", request.pid, request.bucket_id, ())
+
+    async def versions(self, request: VersionsRequest) -> VersionsPage:
+        self.request = request
+        return VersionsPage(
+            "observer", request.pid, request.bucket_id, (), (), None, False
+        )
+
+    async def version(self, request: VersionRequest) -> VersionsPage:
+        self.request = request
+        return VersionsPage(
+            "observer", request.pid, request.wall_ms >> 10, (), (), None, False
+        )
 
 
 @pytest.mark.parametrize("valid", [True, False])
@@ -177,5 +192,42 @@ async def test_ae_inspect_bucket_handler_replies_accept_or_reject(
     if valid:
         assert payload["bucket_id"] == 18
         assert diagnostics.request == BucketRequest(42, 18)
+    else:
+        assert payload["code"] == AntiEntropyRejectError.INVALID
+
+
+@pytest.mark.parametrize(
+    ("handler", "kind", "model"),
+    [
+        ("inspect_versions", "aediag.versions", VersionsRequest(42, 18)),
+        ("inspect_version", "aediag.version", VersionRequest(42, 18, 0, "node-1")),
+    ],
+)
+@pytest.mark.parametrize("valid", [True, False])
+async def test_ae_version_handlers_reply_accept_or_reject(
+    monkeypatch: pytest.MonkeyPatch,
+    handler: str,
+    kind: str,
+    model: VersionsRequest | VersionRequest,
+    valid: bool,
+) -> None:
+    serializer = MsgPackSerializer()
+    diagnostics = _Diagnostics()
+    monkeypatch.setattr(
+        ae,
+        "get_manager",
+        lambda: SimpleNamespace(serializer=serializer, diagnostics=diagnostics),
+    )
+    document = model.to_dict() if valid else {}
+    request = make_envelope(kind=kind, payload=serializer.encode(document))
+
+    responses = [response async for response in getattr(ae, handler)(request)]
+
+    assert len(responses) == 1
+    assert responses[0].kind == f"{kind}.{'accept' if valid else 'reject'}"
+    payload = serializer.decode(responses[0].payload)
+    if valid:
+        assert payload["observer"] == "observer"
+        assert diagnostics.request == model
     else:
         assert payload["code"] == AntiEntropyRejectError.INVALID

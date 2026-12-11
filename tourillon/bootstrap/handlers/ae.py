@@ -31,6 +31,8 @@ from tourlib.models.ae import (
     BucketRequest,
     PartitionRequest,
     PartitionsRequest,
+    VersionRequest,
+    VersionsRequest,
 )
 
 dispatcher = peer_dispatcher()
@@ -120,6 +122,50 @@ async def inspect_bucket(request: Envelope) -> AsyncIterator[Envelope]:
     except ValueError as exc:
         yield replier.reply(
             "aediag.bucket.reject",
+            AntiEntropyRejectError(AntiEntropyRejectError.INVALID, str(exc)),
+        )
+
+
+@dispatcher.on("aediag.versions")
+async def inspect_versions(request: Envelope) -> AsyncIterator[Envelope]:
+    manager = get_manager()
+    replier = DictReplier(manager.serializer, request)
+
+    try:
+        page = await manager.diagnostics.versions(replier.decode(VersionsRequest))
+        yield replier.reply("aediag.versions.accept", page)
+    except MalformedError as exc:
+        yield replier.reply(
+            "aediag.versions.reject",
+            AntiEntropyRejectError(AntiEntropyRejectError.INVALID, str(exc)),
+        )
+    except AntiEntropyRejectError as exc:
+        yield replier.reply("aediag.versions.reject", exc)
+    except ValueError as exc:
+        yield replier.reply(
+            "aediag.versions.reject",
+            AntiEntropyRejectError(AntiEntropyRejectError.INVALID, str(exc)),
+        )
+
+
+@dispatcher.on("aediag.version")
+async def inspect_version(request: Envelope) -> AsyncIterator[Envelope]:
+    manager = get_manager()
+    replier = DictReplier(manager.serializer, request)
+
+    try:
+        page = await manager.diagnostics.version(replier.decode(VersionRequest))
+        yield replier.reply("aediag.version.accept", page)
+    except MalformedError as exc:
+        yield replier.reply(
+            "aediag.version.reject",
+            AntiEntropyRejectError(AntiEntropyRejectError.INVALID, str(exc)),
+        )
+    except AntiEntropyRejectError as exc:
+        yield replier.reply("aediag.version.reject", exc)
+    except ValueError as exc:
+        yield replier.reply(
+            "aediag.version.reject",
             AntiEntropyRejectError(AntiEntropyRejectError.INVALID, str(exc)),
         )
 

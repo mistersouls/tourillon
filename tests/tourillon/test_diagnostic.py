@@ -16,7 +16,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from tourillon.core.models.ae import BucketsResponse, RootsResponse
+from tourillon.core.models.ae import BucketsResponse, KeysResponse, RootsResponse
+from tourillon.core.models.storageschema import Key, Pid
 from tourillon.core.services.diagnostic import AeDiagnostics
 from tourillon.core.storage.cell import DigestCell
 from tourlib.models.ae import (
@@ -24,7 +25,11 @@ from tourlib.models.ae import (
     BucketRequest,
     PartitionRequest,
     PartitionsRequest,
+    VersionRequest,
+    VersionsRequest,
 )
+from tourlib.models.ts import HLCTimestamp
+from tourlib.models.version import Address
 
 pytestmark = pytest.mark.tourillon
 
@@ -39,9 +44,15 @@ class _View:
 
 class _Store:
     retention_versions = 2
+    bucket_shift = 10
 
-    def __init__(self, buckets: dict[int, DigestCell] | None = None) -> None:
+    def __init__(
+        self,
+        buckets: dict[int, DigestCell] | None = None,
+        versions: tuple[Key, ...] = (),
+    ) -> None:
         self.buckets = buckets or {}
+        self.versions = versions
 
     async def roots(self, pids: list[int]) -> dict[int, DigestCell]:
         return {pid: DigestCell() for pid in pids}
@@ -63,6 +74,26 @@ class _Store:
             ]
         return buckets[:limit]
 
+    async def keys(
+        self,
+        start: Key,
+        stop: Key,
+        limit: int,
+        *,
+        include: list | None = None,
+    ) -> list[Key]:
+        start_bytes, stop_bytes = start.to_tag_bytes(), stop.to_tag_bytes()
+        return [
+            key
+            for key in self.versions
+            if start_bytes <= key.to_tag_bytes() < stop_bytes
+        ][:limit]
+
+    async def read_records(self, keys: tuple[Key, ...], _max_bytes: int):
+        stored = set(self.versions)
+        records = [SimpleNamespace(key=key) for key in keys if key in stored]
+        return records, len(keys)
+
 
 class _Caller:
     def __init__(
@@ -70,12 +101,15 @@ class _Caller:
         roots: dict[str, dict[int, bytes]] | None = None,
         buckets: dict[str, dict[int, bytes]] | None = None,
         failures: dict[str, Exception] | None = None,
+        versions: dict[str, tuple[Key, ...]] | None = None,
     ) -> None:
         self.roots = roots or {}
         self.buckets = buckets or {}
         self.failures = failures or {}
+        self.versions = versions or {}
         self.calls: list[tuple[str, tuple[int, ...]]] = []
         self.bucket_calls = []
+        self.version_calls = []
 
     async def rpc(self, peer, kind, request):
         if peer in self.failures:
@@ -90,6 +124,11 @@ class _Caller:
                 if pid in self.roots.get(peer, {})
             ]
             return RootsResponse(tuple((pid, cell) for pid, cell in diffs)).to_dict()
+
+        if kind == "ae.keys":
+            self.version_calls.append((peer, request))
+            keys = self.versions.get(peer, ())
+            return KeysResponse(keys, keys[-1] if keys else None).to_dict()
 
         assert kind == "ae.buckets"
         self.bucket_calls.append((peer, request))
@@ -130,13 +169,22 @@ def _service(
     total: int = 64,
     nodes: set[str] | None = None,
     local_buckets: dict[int, DigestCell] | None = None,
+    local_versions: tuple[Key, ...] = (),
 ) -> AeDiagnostics:
     return AeDiagnostics(
         "observer",
         SimpleNamespace(view=_View(total, replicas)),
         _Topology(nodes or {"node-2", "node-3", "observer"}),
-        _Store(local_buckets),
+        _Store(local_buckets, local_versions),
         caller,
+    )
+
+
+def _key(wall_ms: int, namespace: bytes, key: bytes) -> Key:
+    return Key(
+        Pid(42),
+        Address(key, namespace),
+        HLCTimestamp(wall_ms, 0, "node-1"),
     )
 
 
@@ -186,6 +234,71 @@ async def test_unavailable_replica_is_unknown_not_empty() -> None:
     assert page.partitions[0].replicas[0].error == "timeout"
     assert page.partitions[0].replicas[1].empty is False
     assert page.incomplete
+
+
+async def test_versions_lists_namespace_filtered_entries_and_paginates() -> None:
+    first = _key(1000, b"users", b"alice")
+    second = _key(1001, b"users", b"bob")
+    hidden = _key(1002, b"other", b"carol")
+    service = _service(
+        {42: ("observer",)},
+        _Caller(),
+        local_versions=(first, second, hidden),
+    )
+
+    page = await service.versions(VersionsRequest(42, 0, namespace="users", limit=1))
+    next_page = await service.versions(
+        VersionsRequest(42, 0, namespace="users", limit=1, cursor=page.cursor)
+    )
+
+    assert [(entry.wall_ms, entry.key) for entry in page.versions] == [(1000, b"alice")]
+    assert page.cursor == first.to_tag_bytes().hex()
+    assert [(entry.wall_ms, entry.key) for entry in next_page.versions] == [
+        (1001, b"bob")
+    ]
+    assert next_page.cursor is None
+
+
+async def test_versions_compares_keys_across_expected_replicas() -> None:
+    key = _key(1000, b"users", b"alice")
+    caller = _Caller(versions={"node-2": (key,)})
+    service = _service(
+        {42: ("observer", "node-2")},
+        caller,
+        local_versions=(key,),
+    )
+
+    page = await service.versions(VersionsRequest(42, 0))
+
+    assert len(page.versions) == 1
+    assert [replica.present for replica in page.versions[0].replicas] == [True, True]
+    assert "owned_only" not in caller.version_calls[0][1].to_dict()
+
+
+async def test_version_finds_exact_hlc_and_unavailable_replicas_are_incomplete() -> (
+    None
+):
+    selected = _key(1000, b"users", b"alice")
+    other_time = _key(1001, b"users", b"bob")
+    local = _service(
+        {42: ("observer",)},
+        _Caller(),
+        local_versions=(selected, other_time),
+    )
+
+    page = await local.version(VersionRequest(42, 1000, 0, "node-1"))
+
+    assert [(entry.wall_ms, entry.key) for entry in page.versions] == [(1000, b"alice")]
+    assert page.bucket_id == 0
+
+    unavailable = _service(
+        {42: ("node-2",)},
+        _Caller(failures={"node-2": TimeoutError()}),
+    )
+    incomplete = await unavailable.versions(VersionsRequest(42, 0))
+
+    assert incomplete.versions == ()
+    assert incomplete.incomplete
 
 
 async def test_empty_default_page_reports_incomplete_peer_observation() -> None:

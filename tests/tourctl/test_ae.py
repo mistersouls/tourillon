@@ -26,9 +26,13 @@ from tourclient.exception import RequestRejectedError
 from tourctl.bootstrap.main import main
 from tourctl.bootstrap.terminal import progress_writer
 from tourctl.core.ae import (
+    _encode_versions_cursor,
+    _resume_versions_request,
     inspect_bucket,
     inspect_buckets,
     inspect_partitions,
+    parse_hlc,
+    parse_version_range,
     render_page,
     render_partition,
 )
@@ -46,6 +50,11 @@ from tourlib.models.ae import (
     PartitionsPage,
     PartitionsRequest,
     ReplicaRoot,
+    VersionEntry,
+    VersionReplica,
+    VersionRequest,
+    VersionsPage,
+    VersionsRequest,
 )
 
 pytestmark = pytest.mark.tourctl
@@ -92,6 +101,25 @@ def partition_service(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
             (bucket, BucketReplica("node-3", bytes(7) + b"\x02" + bytes(16))),
         )
     )
+    version_entry = VersionEntry(
+        1000,
+        0,
+        "node-1",
+        b"users",
+        b"alice",
+        (VersionReplica("node-2", True), VersionReplica("node-3", False)),
+    )
+    version_page = VersionsPage(
+        "node-1",
+        42,
+        0,
+        ("node-2", "node-3"),
+        (version_entry,),
+        None,
+        False,
+    )
+    service.versions = AsyncMock(return_value=version_page)
+    service.version = AsyncMock(return_value=version_page)
 
     @asynccontextmanager
     async def connect(name: str, address: str, tourconf, context_name):
@@ -485,6 +513,117 @@ def test_bucket_commands_list_and_inspect_replica_cells(
     assert "AE bucket 18 · partition 42" in output
     assert "Result:     different" in output
     assert partition_service.bucket.await_args.args[0] == BucketRequest(42, 18)
+
+
+def test_version_commands_render_namespace_as_second_list_column(
+    partition_service: MagicMock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(
+            [
+                "ae",
+                "versions",
+                ADDRESS,
+                "42",
+                "0",
+                "--namespace",
+                "users",
+                "--limit",
+                "1",
+            ]
+        )
+
+    assert exc.value.code == 0
+    output = capsys.readouterr().out
+    assert "AE versions · partition: 42 · bucket: 0 · observer: node-1" in output
+    assert re.search(r"^Version\s+Namespace", output, re.MULTILINE)
+    assert "1000:0:node-1" in output
+    assert "users" in output
+    partition_service.versions.assert_awaited_once_with(
+        VersionsRequest(42, 0, namespace="users", limit=1)
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        main(["ae", "version", ADDRESS, "42", "1000:0:node-1"])
+
+    assert exc.value.code == 0
+    output = capsys.readouterr().out
+    assert "AE version · partition: 42 · bucket: 0 · observer: node-1" in output
+    assert "Namespace: users" in output
+    assert "Key:       YWxpY2U= (base64)" in output
+    assert re.search(r"^Replica\s+Presence", output, re.MULTILINE)
+    assert "YWxpY2U=" in output
+    partition_service.version.assert_awaited_once_with(
+        VersionRequest(42, 1000, 0, "node-1")
+    )
+
+
+def test_version_json_encodes_namespace_and_key_bytes(
+    partition_service: MagicMock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(["ae", "versions", ADDRESS, "42", "0", "--json"])
+
+    assert exc.value.code == 0
+    document = json.loads(capsys.readouterr().out)
+    assert document["versions"][0]["namespace"] == "dXNlcnM="
+    assert document["versions"][0]["key"] == "YWxpY2U="
+
+
+def test_version_range_parser_accepts_numeric_utc_date_and_relative_ranges() -> None:
+    assert parse_version_range("200:100") == (100, 200)
+    assert parse_version_range("2024-11-29") == (
+        1732838400000,
+        1732924799999,
+    )
+    first, last = parse_version_range("now:now-30s")
+    assert last - first <= 30000
+    assert last - first >= 29000
+    assert parse_hlc("1000:0:node-1") == (1000, 0, "node-1")
+
+
+def test_version_range_parser_rejects_malformed_input(
+    partition_service: MagicMock,
+) -> None:
+    with pytest.raises(SystemExit, match="inclusive FROM:TO"):
+        main(
+            [
+                "ae",
+                "versions",
+                ADDRESS,
+                "42",
+                "0",
+                "--range",
+                "2024-11-29T00:00:00Z",
+            ]
+        )
+
+    partition_service.versions.assert_not_awaited()
+
+
+def test_versions_cursor_keeps_resolved_filters_across_pages() -> None:
+    request = VersionsRequest(
+        42,
+        18,
+        namespace="users",
+        first_wall_ms=100,
+        last_wall_ms=200,
+    )
+    cursor = _encode_versions_cursor(request, "aabb")
+
+    resumed = _resume_versions_request(
+        VersionsRequest(42, 18, namespace="users", limit=3, cursor=cursor)
+    )
+
+    assert resumed == VersionsRequest(
+        42,
+        18,
+        namespace="users",
+        first_wall_ms=100,
+        last_wall_ms=200,
+        limit=3,
+        cursor="aabb",
+    )
 
 
 @pytest.mark.parametrize("command", ["buckets", "bucket"])

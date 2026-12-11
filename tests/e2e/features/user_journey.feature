@@ -44,6 +44,12 @@ Feature: Operate a real Tourillon database through its command-line tools
     Then the bucket list reports no observed buckets
     And the bucket detail reports its single replica as absent
 
+  Scenario: Inspect versions through the operator commands
+    Given an authorized single-node database
+    When I list and inspect an absent version through the observer
+    Then the version list reports no observed versions
+    And the version detail reports no matching versions
+
   Scenario: Drain a node after joining a cluster
     Given two ready nodes configured for immediate handoff
     And a value written through the node to drain

@@ -31,7 +31,13 @@ from tourclient import KvService
 from tourctl.bootstrap.console_output import ConsoleOutput
 from tourctl.bootstrap.main import main
 from tourctl.bootstrap.terminal import progress_writer, terminal_result
-from tourctl.core.ae import render_bucket, render_buckets, render_page, render_partition
+from tourctl.core.ae import (
+    render_bucket,
+    render_buckets,
+    render_page,
+    render_partition,
+    render_versions,
+)
 from tourctl.core.interactive import UNKNOWN_RESULT, SessionNotice
 from tourctl.core.kv import use_kv_service
 from tourctl.core.node_operation import OperationOutput
@@ -46,6 +52,9 @@ from tourlib.models.ae import (
     PartitionRoots,
     PartitionsPage,
     ReplicaRoot,
+    VersionEntry,
+    VersionReplica,
+    VersionsPage,
 )
 
 pytestmark = pytest.mark.tourctl
@@ -335,6 +344,43 @@ def test_ae_bucket_page_summary_highlights_count_but_not_cursor(
     assert not result.get_style_at_offset(
         console, result.plain.index("next cursor: 18")
     )
+
+
+def test_ae_versions_report_matches_bucket_title_and_summary_styles(
+    terminal: TerminalStream,
+) -> None:
+    page = VersionsPage(
+        "observer",
+        42,
+        18,
+        ("node-1",),
+        (
+            VersionEntry(
+                1000,
+                0,
+                "node-1",
+                b"users",
+                b"alice",
+                (VersionReplica("node-1", True),),
+            ),
+        ),
+        None,
+        False,
+    )
+    report = render_versions(page)
+
+    with redirect_stdout(terminal):
+        result = terminal_result(report)
+
+    assert isinstance(result, Text)
+    assert re.search(r"^Version\s+Namespace", result.plain, re.MULTILINE)
+    console = Console()
+    title = result.get_style_at_offset(console, result.plain.index("AE versions"))
+    summary = result.get_style_at_offset(
+        console, result.plain.index("1 versions displayed")
+    )
+    assert title.bold and title.color is None
+    assert summary.bold and summary.color.number == Color.parse("green").number
 
 
 @pytest.mark.parametrize("interactive", [False, True])

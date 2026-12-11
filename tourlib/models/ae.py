@@ -17,9 +17,11 @@
 from dataclasses import dataclass
 from typing import Any, Self
 
+from tourlib.constant import MAX_KEY_LEN, MAX_NAMESPACE_LEN
 from tourlib.validation import (
     model_fields,
     validate_bool,
+    validate_node_id_size,
     validate_text,
     validate_uint,
 )
@@ -30,6 +32,8 @@ ROOT_CELL_BYTES = ROOT_COUNT_BYTES + ROOT_DIGEST_BYTES
 MAX_PARTITION_PAGE = 128
 MAX_BUCKET_PAGE = 128
 MAX_BUCKET_ID = (1 << 64) - 1
+MAX_VERSION_PAGE = 128
+MAX_VERSION_CURSOR = 4096
 
 
 @dataclass(frozen=True, slots=True)
@@ -428,11 +432,244 @@ class BucketDetail:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class VersionsRequest:
+    pid: int
+    bucket_id: int
+    namespace: str | None = None
+    first_wall_ms: int | None = None
+    last_wall_ms: int | None = None
+    limit: int = 20
+    cursor: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_uint(self.pid, "pid")
+        _validate_bucket_id(self.bucket_id, "bucket_id")
+        if self.namespace is not None:
+            validate_text(self.namespace, "namespace")
+        _validate_wall_bounds(self.first_wall_ms, self.last_wall_ms)
+        if not 1 <= validate_uint(self.limit, "limit", 1) <= MAX_VERSION_PAGE:
+            raise ValueError(f"limit must be <= {MAX_VERSION_PAGE}")
+        _validate_version_cursor(self.cursor)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pid": self.pid,
+            "bucket_id": self.bucket_id,
+            "namespace": self.namespace,
+            "first_wall_ms": self.first_wall_ms,
+            "last_wall_ms": self.last_wall_ms,
+            "limit": self.limit,
+            "cursor": self.cursor,
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> Self:
+        return cls(**model_fields(data, cls))
+
+
+@dataclass(frozen=True, slots=True)
+class VersionRequest:
+    pid: int
+    wall_ms: int
+    counter: int
+    node_id: str
+    limit: int = 20
+    cursor: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_uint(self.pid, "pid")
+        _validate_version_identity(self.wall_ms, self.counter, self.node_id)
+        if not 1 <= validate_uint(self.limit, "limit", 1) <= MAX_VERSION_PAGE:
+            raise ValueError(f"limit must be <= {MAX_VERSION_PAGE}")
+        _validate_version_cursor(self.cursor)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "pid": self.pid,
+            "wall_ms": self.wall_ms,
+            "counter": self.counter,
+            "node_id": self.node_id,
+            "limit": self.limit,
+            "cursor": self.cursor,
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> Self:
+        return cls(**model_fields(data, cls))
+
+
+@dataclass(frozen=True, slots=True)
+class VersionReplica:
+    node_id: str
+    present: bool | None
+    error: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_text(self.node_id, "node_id")
+        if self.present is not None:
+            validate_bool(self.present, "present")
+        if self.error not in (None, "timeout", "unknown"):
+            raise ValueError("error must be timeout, unknown, or null")
+        if (self.present is None) != (self.error is not None):
+            raise ValueError("unknown presence must have an error")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "node_id": self.node_id,
+            "present": self.present,
+            "error": self.error,
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> Self:
+        return cls(**model_fields(data, cls))
+
+
+@dataclass(frozen=True, slots=True)
+class VersionEntry:
+    wall_ms: int
+    counter: int
+    node_id: str
+    namespace: bytes
+    key: bytes
+    replicas: tuple[VersionReplica, ...]
+
+    def __post_init__(self) -> None:
+        _validate_version_identity(self.wall_ms, self.counter, self.node_id)
+        _validate_address_bytes(self.namespace, self.key)
+        if any(not isinstance(replica, VersionReplica) for replica in self.replicas):
+            raise ValueError("replicas must contain VersionReplica values")
+        _validate_node_ids(tuple(replica.node_id for replica in self.replicas))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "wall_ms": self.wall_ms,
+            "counter": self.counter,
+            "node_id": self.node_id,
+            "namespace": self.namespace,
+            "key": self.key,
+            "replicas": [replica.to_dict() for replica in self.replicas],
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> Self:
+        document = model_fields(data, cls)
+        replicas = document["replicas"]
+        if not isinstance(replicas, list):
+            raise ValueError("replicas must be a list")
+        return cls(
+            wall_ms=document["wall_ms"],
+            counter=document["counter"],
+            node_id=document["node_id"],
+            namespace=document["namespace"],
+            key=document["key"],
+            replicas=tuple(VersionReplica.from_dict(item) for item in replicas),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class VersionsPage:
+    observer: str
+    pid: int
+    bucket_id: int
+    replicas: tuple[str, ...]
+    versions: tuple[VersionEntry, ...]
+    cursor: str | None
+    incomplete: bool
+
+    def __post_init__(self) -> None:
+        validate_text(self.observer, "observer")
+        validate_uint(self.pid, "pid")
+        _validate_bucket_id(self.bucket_id, "bucket_id")
+        _validate_node_ids(self.replicas)
+        if any(not isinstance(item, VersionEntry) for item in self.versions):
+            raise ValueError("versions must contain VersionEntry values")
+        if any(
+            tuple(replica.node_id for replica in version.replicas) != self.replicas
+            for version in self.versions
+        ):
+            raise ValueError("version replicas must match the page replica order")
+        validate_bool(self.incomplete, "incomplete")
+        if self.cursor is not None:
+            _validate_version_cursor(self.cursor)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "observer": self.observer,
+            "pid": self.pid,
+            "bucket_id": self.bucket_id,
+            "replicas": list(self.replicas),
+            "versions": [version.to_dict() for version in self.versions],
+            "cursor": self.cursor,
+            "incomplete": self.incomplete,
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> Self:
+        document = model_fields(data, cls)
+        replicas = document["replicas"]
+        versions = document["versions"]
+        if not isinstance(replicas, list) or not isinstance(versions, list):
+            raise ValueError("replicas and versions must be lists")
+        return cls(
+            observer=document["observer"],
+            pid=document["pid"],
+            bucket_id=document["bucket_id"],
+            replicas=tuple(replicas),
+            versions=tuple(VersionEntry.from_dict(item) for item in versions),
+            cursor=document["cursor"],
+            incomplete=document["incomplete"],
+        )
+
+
 def _validate_bucket_id(value: object, name: str) -> int:
     bucket_id = validate_uint(value, name)
     if bucket_id > MAX_BUCKET_ID:
         raise ValueError(f"{name} must be <= {MAX_BUCKET_ID}")
     return bucket_id
+
+
+def _validate_wall_bounds(first: int | None, last: int | None) -> None:
+    for name, value in (("first_wall_ms", first), ("last_wall_ms", last)):
+        if value is not None:
+            validate_uint(value, name)
+            if value > (1 << 64) - 1:
+                raise ValueError(f"{name} must fit in 64 bits")
+
+    if first is not None and last is not None and first > last:
+        raise ValueError("first_wall_ms must be <= last_wall_ms")
+
+
+def _validate_version_cursor(cursor: str | None) -> None:
+    if cursor is None:
+        return
+
+    validate_text(cursor, "cursor", nonblank=True)
+    if len(cursor) > MAX_VERSION_CURSOR:
+        raise ValueError(f"cursor must be <= {MAX_VERSION_CURSOR} characters")
+
+
+def _validate_version_identity(wall_ms: int, counter: int, node_id: str) -> None:
+    validate_uint(wall_ms, "wall_ms")
+    validate_uint(counter, "counter")
+    if wall_ms > (1 << 64) - 1:
+        raise ValueError("wall_ms must fit in 64 bits")
+    if counter > (1 << 16) - 1:
+        raise ValueError("counter must fit in 16 bits")
+    validate_text(node_id, "node_id", nonblank=True)
+    validate_node_id_size(node_id)
+
+
+def _validate_address_bytes(namespace: bytes, key: bytes) -> None:
+    if not isinstance(namespace, bytes):
+        raise ValueError("namespace must be bytes")
+    if len(namespace) > MAX_NAMESPACE_LEN:
+        raise ValueError(f"namespace must be <= {MAX_NAMESPACE_LEN} bytes")
+    if not isinstance(key, bytes):
+        raise ValueError("key must be bytes")
+    if len(key) > MAX_KEY_LEN:
+        raise ValueError(f"key must be <= {MAX_KEY_LEN} bytes")
 
 
 def _validate_node_ids(node_ids: tuple[str, ...]) -> None:

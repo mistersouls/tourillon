@@ -28,6 +28,9 @@ from tourlib.models.ae import (
     PartitionRequest,
     PartitionsPage,
     PartitionsRequest,
+    VersionRequest,
+    VersionsPage,
+    VersionsRequest,
 )
 
 
@@ -89,6 +92,32 @@ class AeService:
             return BucketDetail.from_dict(self._serializer.decode(response.payload))
         except (TypeError, ValueError) as exc:
             raise ResponseError(f"invalid aediag.bucket response: {exc}") from exc
+
+    async def versions(self, request: VersionsRequest) -> VersionsPage:
+        response = await self._transport.request(
+            kind="aediag.versions",
+            document=request.to_dict(),
+        )
+
+        self._check_response(response, "aediag.versions", "version diagnostics")
+
+        try:
+            return VersionsPage.from_dict(self._serializer.decode(response.payload))
+        except (TypeError, ValueError) as exc:
+            raise ResponseError(f"invalid aediag.versions response: {exc}") from exc
+
+    async def version(self, request: VersionRequest) -> VersionsPage:
+        response = await self._transport.request(
+            kind="aediag.version",
+            document=request.to_dict(),
+        )
+
+        self._check_response(response, "aediag.version", "version detail")
+
+        try:
+            return VersionsPage.from_dict(self._serializer.decode(response.payload))
+        except (TypeError, ValueError) as exc:
+            raise ResponseError(f"invalid aediag.version response: {exc}") from exc
 
     def _check_response(self, response: Envelope, kind: str, description: str) -> None:
         if response.kind == f"{kind}.reject":

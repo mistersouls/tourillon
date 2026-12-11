@@ -13,8 +13,13 @@
 # limitations under the License.
 
 import asyncio
+import base64
+import calendar
+import json
+import re
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +42,10 @@ from tourlib.models.ae import (
     PartitionsPage,
     PartitionsRequest,
     ReplicaRoot,
+    VersionEntry,
+    VersionRequest,
+    VersionsPage,
+    VersionsRequest,
 )
 
 PARTITIONS_ERROR_PROFILE = ErrorProfile(
@@ -53,6 +62,21 @@ BUCKETS_ERROR_PROFILE = ErrorProfile(
     refused="Tourillon observer refused the AE diagnostics connection",
     unreachable="Unable to reach the AE observer",
     invalid_response="Tourillon observer returned invalid bucket diagnostics",
+)
+VERSIONS_ERROR_PROFILE = ErrorProfile(
+    action_failed="AE version diagnostics failed",
+    tls_failed="TLS setup or handshake failed during AE version diagnostics",
+    refused="Tourillon observer refused the AE diagnostics connection",
+    unreachable="Unable to reach the AE observer",
+    invalid_response="Tourillon observer returned invalid version diagnostics",
+)
+_DATE_ONLY = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
+_RELATIVE_TIME = re.compile(r"now(?:-(\d+)([smdy]))?\Z")
+_RANGE = re.compile(
+    r"(?P<first>\d+|now(?:-\d+[smdy])?|\d{4}-\d{2}-\d{2}"
+    r"(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z)?)"
+    r":(?P<last>\d+|now(?:-\d+[smdy])?|\d{4}-\d{2}-\d{2}"
+    r"(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z)?)\Z"
 )
 
 type ProgressWriter = Callable[[OperationOutput], None]
@@ -204,6 +228,204 @@ async def inspect_bucket(
         return render_json(_json_bucket_detail(detail))
 
     return render_bucket(detail)
+
+
+async def inspect_versions(
+    address: str,
+    request: VersionsRequest,
+    *,
+    as_json: bool,
+    tourconf: str | Path | None,
+    context_name: str | None,
+) -> str:
+    try:
+        request = _resume_versions_request(request)
+    except ValueError as exc:
+        raise_user_error(f"AE version cursor rejected: {exc}")
+
+    try:
+        async with peer_service("ae", address, tourconf, context_name) as service:
+            assert isinstance(service, AeService)
+            page = await service.versions(request)
+        _validate_versions_page(
+            page, request.pid, request.limit, request.bucket_id, request.cursor
+        )
+        if page.cursor is not None:
+            page = replace(page, cursor=_encode_versions_cursor(request, page.cursor))
+    except RequestRejectedError as exc:
+        raise_user_error(f"AE version diagnostics rejected: {exc}")
+    except (
+        asyncio.CancelledError,
+        KeyboardInterrupt,
+    ):
+        raise
+    except (
+        OSError,
+        TimeoutError,
+        ValueError,
+        EnvelopeError,
+        ResponseError,
+        UnknownServiceError,
+    ) as exc:
+        raise_user_error(handle_error(exc, context_name, VERSIONS_ERROR_PROFILE))
+
+    if as_json:
+        return render_json(_json_versions_page(page))
+
+    return render_versions(page)
+
+
+async def inspect_version(
+    address: str,
+    request: VersionRequest,
+    *,
+    as_json: bool,
+    tourconf: str | Path | None,
+    context_name: str | None,
+) -> str:
+    try:
+        async with peer_service("ae", address, tourconf, context_name) as service:
+            assert isinstance(service, AeService)
+            page = await service.version(request)
+        _validate_versions_page(
+            page,
+            request.pid,
+            request.limit,
+            None,
+            request.cursor,
+        )
+        if any(
+            (entry.wall_ms, entry.counter, entry.node_id)
+            != (request.wall_ms, request.counter, request.node_id)
+            for entry in page.versions
+        ):
+            raise ResponseError("version detail returned a different HLC")
+    except RequestRejectedError as exc:
+        raise_user_error(f"AE version diagnostics rejected: {exc}")
+    except (
+        asyncio.CancelledError,
+        KeyboardInterrupt,
+    ):
+        raise
+    except (
+        OSError,
+        TimeoutError,
+        ValueError,
+        EnvelopeError,
+        ResponseError,
+        UnknownServiceError,
+    ) as exc:
+        raise_user_error(handle_error(exc, context_name, VERSIONS_ERROR_PROFILE))
+
+    if as_json:
+        return render_json(_json_versions_page(page))
+
+    return render_version(page, request)
+
+
+def parse_version_range(value: str | None) -> tuple[int | None, int | None]:
+    if value is None:
+        return None, None
+
+    now = datetime.now(UTC)
+    if _DATE_ONLY.fullmatch(value):
+        first = datetime.combine(date.fromisoformat(value), time.min, UTC)
+        return _milliseconds(first), _milliseconds(first + timedelta(days=1)) - 1
+
+    match = _RANGE.fullmatch(value)
+    if match is None:
+        raise ValueError("range must use the inclusive FROM:TO format")
+
+    first = _resolve_wall_ms(match.group("first"), now)
+    last = _resolve_wall_ms(match.group("last"), now)
+    return min(first, last), max(first, last)
+
+
+def parse_hlc(value: str) -> tuple[int, int, str]:
+    try:
+        wall_ms, counter, node_id = value.split(":", 2)
+        return int(wall_ms), int(counter), node_id
+    except ValueError as exc:
+        raise ValueError("HLC must use wall_ms:counter:node_id format") from exc
+
+
+def _resolve_wall_ms(value: str, now: datetime) -> int:
+    if value.isdecimal():
+        return int(value)
+
+    relative = _RELATIVE_TIME.fullmatch(value)
+    if relative is not None:
+        amount_text, unit = relative.groups()
+        if amount_text is None:
+            return _milliseconds(now)
+        amount = int(amount_text)
+        if unit == "y":
+            target_year = now.year - amount
+            target_day = min(now.day, calendar.monthrange(target_year, now.month)[1])
+            return _milliseconds(now.replace(year=target_year, day=target_day))
+        scale = {"s": 1, "m": 60, "d": 86400}[unit]
+        return _milliseconds(now - timedelta(seconds=amount * scale))
+
+    if _DATE_ONLY.fullmatch(value):
+        return _milliseconds(datetime.combine(date.fromisoformat(value), time.min, UTC))
+
+    return _milliseconds(datetime.fromisoformat(value[:-1] + "+00:00"))
+
+
+def _milliseconds(value: datetime) -> int:
+    return int(value.timestamp() * 1000)
+
+
+def _resume_versions_request(request: VersionsRequest) -> VersionsRequest:
+    token = request.cursor
+    if token is None or not token.startswith("v1."):
+        return request
+
+    try:
+        token_data = json.loads(base64.urlsafe_b64decode(token[3:] + "=="))
+        stored = VersionsRequest.from_dict(token_data["request"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("cursor is malformed") from exc
+
+    if (
+        not isinstance(token_data, dict)
+        or type(token_data.get("version")) is not int
+        or token_data["version"] != 1
+        or stored.cursor is None
+    ):
+        raise ValueError("cursor is malformed")
+    if (request.pid, request.bucket_id, request.namespace) != (
+        stored.pid,
+        stored.bucket_id,
+        stored.namespace,
+    ):
+        raise ValueError("cursor does not match the partition, bucket, or namespace")
+    if (
+        request.first_wall_ms is not None
+        and request.first_wall_ms != stored.first_wall_ms
+    ) or (
+        request.last_wall_ms is not None and request.last_wall_ms != stored.last_wall_ms
+    ):
+        raise ValueError("cursor does not match the requested time range")
+
+    return replace(
+        request,
+        first_wall_ms=stored.first_wall_ms,
+        last_wall_ms=stored.last_wall_ms,
+        cursor=stored.cursor,
+    )
+
+
+def _encode_versions_cursor(request: VersionsRequest, cursor: str) -> str:
+    stored = replace(request, cursor=cursor)
+    document = json.dumps(
+        {"version": 1, "request": stored.to_dict()},
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode()
+
+    return "v1." + base64.urlsafe_b64encode(document).decode("ascii").rstrip("=")
 
 
 async def _inspect_pages(
@@ -452,6 +674,135 @@ def render_bucket(detail: BucketDetail) -> str:
     return "\n".join(lines)
 
 
+def render_versions(page: VersionsPage) -> str:
+    reference = page.replicas[0] if page.replicas else "none"
+    lines = [
+        f"AE versions · partition: {page.pid} · bucket: {page.bucket_id} · "
+        f"observer: {page.observer}",
+        f"Reference: {reference}",
+        "",
+    ]
+    rows = []
+
+    for version in page.versions:
+        reference_presence = _version_presence(version, 0)
+        comparisons = " · ".join(
+            f"{replica.node_id}: {_presence(replica.present)}"
+            for replica in version.replicas[1:]
+        )
+        rows.append(
+            (
+                _version_hlc(version),
+                _namespace_label(version.namespace),
+                reference_presence,
+                comparisons or "no expected replicas",
+            )
+        )
+
+    if rows:
+        lines.extend(
+            _table(
+                ("Version", "Namespace", "Reference", "Replica comparison"),
+                rows,
+            )
+        )
+    else:
+        lines.append("No versions observed.")
+
+    lines.append("")
+    summary = f"{len(page.versions)} versions displayed"
+    if page.cursor is not None:
+        summary += f" · next cursor: {page.cursor}"
+    if page.incomplete:
+        summary += " · incomplete observations"
+    lines.append(summary)
+
+    return "\n".join(lines)
+
+
+def render_version(page: VersionsPage, request: VersionRequest) -> str:
+    reference = page.replicas[0] if page.replicas else "none"
+    lines = [
+        f"AE version · partition: {page.pid} · bucket: {page.bucket_id} · "
+        f"observer: {page.observer}",
+        f"Version:   {request.wall_ms}:{request.counter}:{request.node_id}",
+    ]
+
+    if not page.versions:
+        lines.extend(["", "No matching versions observed."])
+    else:
+        for index, version in enumerate(page.versions):
+            if index:
+                lines.append("")
+            lines.extend(
+                [
+                    f"Namespace: {_namespace_label(version.namespace)}",
+                    f"Key:       {base64.b64encode(version.key).decode('ascii')} "
+                    "(base64)",
+                    f"Reference: {reference}",
+                    "",
+                ]
+            )
+            if version.replicas:
+                lines.extend(
+                    _table(
+                        ("Replica", "Presence"),
+                        [
+                            (replica.node_id, _presence(replica.present))
+                            for replica in version.replicas
+                        ],
+                    )
+                )
+            else:
+                lines.append("No expected replicas in the observer's placement view.")
+
+    if page.cursor is not None:
+        lines.extend(["", f"More matches · next cursor: {page.cursor}"])
+    if page.incomplete:
+        lines.extend(["", "Replica observations are incomplete."])
+
+    return "\n".join(lines)
+
+
+def _validate_versions_page(
+    page: VersionsPage,
+    pid: int,
+    limit: int,
+    bucket_id: int | None,
+    previous_cursor: str | None,
+) -> None:
+    if page.pid != pid:
+        raise ResponseError("version page returned a different partition")
+    if bucket_id is not None and page.bucket_id != bucket_id:
+        raise ResponseError("version page returned a different bucket")
+    if len(page.versions) > limit:
+        raise ResponseError("version page exceeded the requested limit")
+    if page.cursor is not None and page.cursor == previous_cursor:
+        raise ResponseError("version page cursor did not advance")
+
+
+def _version_hlc(version: VersionEntry) -> str:
+    return f"{version.wall_ms}:{version.counter}:{version.node_id}"
+
+
+def _version_presence(version: VersionEntry, index: int) -> str:
+    if index >= len(version.replicas):
+        return "unknown"
+
+    return _presence(version.replicas[index].present)
+
+
+def _presence(value: bool | None) -> str:
+    return "present" if value is True else "absent" if value is False else "unknown"
+
+
+def _namespace_label(value: bytes) -> str:
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError:
+        return f"0x{value.hex()}"
+
+
 def _list_rows(page: PartitionsPage) -> list[str]:
     rows = []
     for entry in page.partitions:
@@ -604,4 +955,13 @@ def _json_bucket_detail(detail: BucketDetail) -> dict[str, Any]:
         cell = replica["cell"]
         replica["cell"] = None if cell is None else cell.hex()
     document["incomplete"] = detail.incomplete
+    return document
+
+
+def _json_versions_page(page: VersionsPage) -> dict[str, Any]:
+    document = page.to_dict()
+    for version in document["versions"]:
+        version["namespace"] = base64.b64encode(version["namespace"]).decode("ascii")
+        version["key"] = base64.b64encode(version["key"]).decode("ascii")
+
     return document

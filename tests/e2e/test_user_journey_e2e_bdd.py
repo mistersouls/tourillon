@@ -191,6 +191,41 @@ def empty_bucket_detail(journey: Journey) -> None:
     assert re.search(r"^A\s+—\s+reference$", output, re.MULTILINE)
 
 
+@when("I list and inspect an absent version through the observer")
+def inspect_versions(journey: Journey) -> None:
+    node = journey.nodes["A"]
+    listing = journey.ctl_result(
+        node,
+        "ae",
+        "versions",
+        node.peer,
+        "0",
+        "0",
+        "--namespace",
+        "users",
+    )
+    assert listing.returncode == 0, listing.stdout + listing.stderr
+    journey.observations["version-list"] = listing.stdout
+
+    detail = journey.ctl_result(node, "ae", "version", node.peer, "0", "0:0:node-1")
+    assert detail.returncode == 0, detail.stdout + detail.stderr
+    journey.observations["version-detail"] = detail.stdout
+
+
+@then("the version list reports no observed versions")
+def empty_version_listed(journey: Journey) -> None:
+    output = journey.observations["version-list"]
+    assert "AE versions · partition: 0 · bucket: 0" in output
+    assert "No versions observed." in output
+
+
+@then("the version detail reports no matching versions")
+def empty_version_detail(journey: Journey) -> None:
+    output = journey.observations["version-detail"]
+    assert "AE version · partition: 0 · bucket: 0" in output
+    assert "No matching versions observed." in output
+
+
 @given("reference data written before any other node joins")
 def references(journey: Journey) -> None:
     for index in range(12):

@@ -583,6 +583,17 @@ def test_scope_round_trips_retention_versions() -> None:
     assert Scope.from_dict(scope.to_dict()) == scope
 
 
+def test_ae_keys_request_round_trips_without_owned_filter() -> None:
+    scope = Scope((1,), bytes(16), 2)
+    start = Key(Pid(1), Address(b"ns", b"a"), HLCTimestamp(1, 0, "node"))
+    stop = Key(Pid(1), Address(b"ns", b"b"), HLCTimestamp(2, 0, "node"))
+    request = KeysRequest(scope, start, stop, 10)
+    document = request.to_dict()
+
+    assert "owned_only" not in document
+    assert KeysRequest.from_dict(document) == request
+
+
 @pytest.mark.parametrize(
     ("document", "message"),
     [

@@ -21,13 +21,19 @@ from tourctl.core.ae import (
     inspect_buckets,
     inspect_partition,
     inspect_partitions,
+    inspect_version,
+    inspect_versions,
+    parse_hlc,
     parse_range,
+    parse_version_range,
 )
 from tourlib.models.ae import (
     BucketListRequest,
     BucketRequest,
     PartitionRequest,
     PartitionsRequest,
+    VersionRequest,
+    VersionsRequest,
 )
 
 ae_app = App(name="ae", help="Replica anti-entropy diagnostics.")
@@ -178,6 +184,101 @@ async def bucket(
         raise SystemExit(str(exc)) from None
 
     return await inspect_bucket(
+        address,
+        request,
+        as_json=json,
+        tourconf=opts.tourconf,
+        context_name=opts.context,
+    )
+
+
+@ae_app.command(name="versions")
+async def versions(
+    address: str,
+    pid: int,
+    bucket_id: int,
+    *,
+    namespace: str | None = None,
+    range: str | None = None,
+    limit: int = 20,
+    cursor: str | None = None,
+    json: bool = False,
+    opts: GlobalOptions | None = None,
+) -> str:
+    """List observed versions in one bucket.
+
+    :param address: Peer address of the observer node.
+    :param pid: Partition ID to inspect.
+    :param bucket_id: Bucket ID to inspect.
+    :param namespace: Keep versions for this namespace.
+    :param range: Inclusive HLC wall-time range in FROM:TO format.
+    :param limit: Maximum number of versions returned.
+    :param cursor: Resume after this version cursor.
+    :param json: Print version observations as JSON.
+    :param opts: Client configuration and context.
+    """
+    opts = opts or GlobalOptions()
+
+    try:
+        first, last = parse_version_range(range)
+        request = VersionsRequest(
+            pid=pid,
+            bucket_id=bucket_id,
+            namespace=namespace,
+            first_wall_ms=first,
+            last_wall_ms=last,
+            limit=limit,
+            cursor=cursor,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+
+    return await inspect_versions(
+        address,
+        request,
+        as_json=json,
+        tourconf=opts.tourconf,
+        context_name=opts.context,
+    )
+
+
+@ae_app.command(name="version")
+async def version(
+    address: str,
+    pid: int,
+    hlc: str,
+    *,
+    limit: int = 20,
+    cursor: str | None = None,
+    json: bool = False,
+    opts: GlobalOptions | None = None,
+) -> str:
+    """Find every observed address for one HLC.
+
+    :param address: Peer address of the observer node.
+    :param pid: Partition ID to inspect.
+    :param hlc: Complete HLC in wall_ms:counter:node_id format.
+    :param limit: Maximum number of matching versions returned.
+    :param cursor: Resume after this version cursor.
+    :param json: Print version observations as JSON.
+    :param opts: Client configuration and context.
+    """
+    opts = opts or GlobalOptions()
+
+    try:
+        wall_ms, counter, node_id = parse_hlc(hlc)
+        request = VersionRequest(
+            pid=pid,
+            wall_ms=wall_ms,
+            counter=counter,
+            node_id=node_id,
+            limit=limit,
+            cursor=cursor,
+        )
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+
+    return await inspect_version(
         address,
         request,
         as_json=json,

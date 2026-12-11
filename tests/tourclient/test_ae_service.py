@@ -33,6 +33,11 @@ from tourlib.models.ae import (
     PartitionsPage,
     PartitionsRequest,
     ReplicaRoot,
+    VersionEntry,
+    VersionReplica,
+    VersionRequest,
+    VersionsPage,
+    VersionsRequest,
 )
 
 pytestmark = pytest.mark.tourctl
@@ -200,6 +205,59 @@ async def test_ae_service_maps_bucket_rejection_details() -> None:
 
     with pytest.raises(RequestRejectedError, match="unknown bucket") as exc:
         await service.bucket(BucketRequest(42, 18))
+
+    assert exc.value.code == "invalid"
+
+
+async def test_ae_service_requests_version_pages_and_details() -> None:
+    transport = _Transport()
+    service = AeService(transport, MsgPackSerializer())
+    page = VersionsPage(
+        "node-1",
+        42,
+        18,
+        ("node-2",),
+        (
+            VersionEntry(
+                1732900000000,
+                0,
+                "node-1",
+                b"users",
+                b"alice",
+                (VersionReplica("node-2", True),),
+            ),
+        ),
+        None,
+        False,
+    )
+    request = VersionsRequest(42, 18, namespace="users", limit=1)
+    transport.response_kind = "aediag.versions.accept"
+    transport.response_document = page.to_dict()
+
+    decoded_page = await service.versions(request)
+
+    assert transport.kind == "aediag.versions"
+    assert transport.document == request.to_dict()
+    assert decoded_page == page
+
+    detail_request = VersionRequest(42, 1732900000000, 0, "node-1")
+    transport.response_kind = "aediag.version.accept"
+
+    decoded_detail = await service.version(detail_request)
+
+    assert transport.kind == "aediag.version"
+    assert transport.document == detail_request.to_dict()
+    assert decoded_detail == page
+
+
+async def test_ae_service_maps_version_rejection_details() -> None:
+    transport = _Transport()
+    transport.response_kind = "aediag.versions.reject"
+    transport.response_document = {"code": "invalid", "message": "unknown bucket"}
+    service = AeService(transport, MsgPackSerializer())
+
+    with pytest.raises(RequestRejectedError, match="unknown bucket") as exc:
+        await service.versions(VersionsRequest(42, 18))
 
     assert exc.value.code == "invalid"
 

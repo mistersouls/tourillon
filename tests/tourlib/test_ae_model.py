@@ -30,6 +30,11 @@ from tourlib.models.ae import (
     PartitionsPage,
     PartitionsRequest,
     ReplicaRoot,
+    VersionEntry,
+    VersionReplica,
+    VersionRequest,
+    VersionsPage,
+    VersionsRequest,
 )
 
 pytestmark = pytest.mark.tourlib
@@ -170,6 +175,56 @@ def test_bucket_list_page_rejects_non_descending_ids() -> None:
 
     with pytest.raises(ValueError, match="descending"):
         BucketListPage("observer", 42, replicas, buckets, None, False)
+
+
+def test_version_models_round_trip_and_validate_presence() -> None:
+    entry = VersionEntry(
+        1732900000000,
+        1,
+        "node-1",
+        b"users",
+        b"alice",
+        (
+            VersionReplica("node-2", True),
+            VersionReplica("node-3", None, "timeout"),
+        ),
+    )
+    page = VersionsPage(
+        "observer",
+        42,
+        18,
+        ("node-2", "node-3"),
+        (entry,),
+        "cursor",
+        True,
+    )
+    listing = VersionsRequest(42, 18, namespace="users", limit=3)
+    detail = VersionRequest(42, 1732900000000, 1, "node-1")
+
+    assert VersionsPage.from_dict(page.to_dict()) == page
+    assert VersionsRequest.from_dict(listing.to_dict()) == listing
+    assert VersionRequest.from_dict(detail.to_dict()) == detail
+
+    with pytest.raises(ValueError, match="unknown presence"):
+        VersionReplica("node-2", None)
+    with pytest.raises(ValueError, match="boolean"):
+        VersionReplica("node-2", 1)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"limit": 0},
+        {"pid": True},
+        {"first_wall_ms": -1},
+        {"first_wall_ms": 8, "last_wall_ms": 7},
+        {"wall_ms": 1 << 64},
+    ],
+)
+def test_version_requests_reject_invalid_bounds(values: dict[str, object]) -> None:
+    request_type = VersionRequest if "wall_ms" in values else VersionsRequest
+    with pytest.raises((TypeError, ValueError, ValidationError)):
+        request_type(**values)
 
 
 @pytest.mark.parametrize(
