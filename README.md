@@ -113,9 +113,12 @@ report its state:
 ```sh
 tourctl probe ping client --tourconf ./tourconf.toml
 tourctl node status 127.0.0.1:7001 --tourconf ./tourconf.toml
+tourctl node list 127.0.0.1:7001 --tourconf ./tourconf.toml
 ```
 
-The status report connects to the node's peer address. Run `tourctl node --help` to
+Both commands under `node` require the observer's peer address. `node list`
+shows the members known to that observer.
+Run `tourctl node --help` to
 see node commands and `tourctl --help` for data commands.
 
 ## Before using Tourillon

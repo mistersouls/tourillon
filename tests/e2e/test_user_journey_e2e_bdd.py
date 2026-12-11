@@ -278,6 +278,29 @@ def converged(journey: Journey) -> None:
         assert journey.ready(node)
 
 
+@then("I can page through both members from the observer of my choice")
+def page_members(journey: Journey) -> None:
+    a, b = journey.nodes["A"], journey.nodes["B"]
+
+    for observer in (a, b):
+        args = ("node", "list", observer.peer, "--limit", "1", "--json")
+        first = journey.ctl(a, *args)
+        assert first["cursor"] == a.name
+        last = journey.ctl(a, *args, "--cursor", first["cursor"])
+        assert last["cursor"] is None
+        assert first["observer"] == last["observer"] == observer.name
+
+        for page, node in ((first, a), (last, b)):
+            (member,) = page["members"]
+            assert (member["node_id"], member["address"], member["phase"]) == (
+                node.name,
+                node.peer,
+                "READY",
+            )
+            assert (member["probe"] is None) == (node == observer)
+            assert member["epoch"] >= 0
+
+
 def partition_id(key: str, shift: int) -> int:
     serializer = MsgPackSerializer()
     address = Address(

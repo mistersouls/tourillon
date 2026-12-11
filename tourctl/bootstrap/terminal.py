@@ -29,9 +29,9 @@ from tourctl.core.node_operation import PROGRESS_LABEL_WIDTH, OperationOutput
 from tourctl.core.render import JsonDocument
 from tourctl.core.status import STATUS_LABEL_WIDTH
 
-_PAGE_SUMMARY = re.compile(r"\d+ partitions displayed · [\d,]+ scanned")
-_BUCKET_PAGE_SUMMARY = re.compile(r"\d+ buckets displayed")
-_VERSION_PAGE_SUMMARY = re.compile(r"\d+ versions displayed")
+_PAGE_SUMMARY = re.compile(
+    r"\d+ (?:partitions displayed · [\d,]+ scanned|(?:buckets|versions|members?) displayed)"
+)
 
 
 def supports_style(stream: TextIO) -> bool:
@@ -137,28 +137,8 @@ def _report_rows(lines: list[str]) -> Iterator[tuple[str, str]]:
             yield "", line
 
 
-def _partition_parts(line: str, *, success: str) -> Iterator[tuple[str, str]]:
+def _page_parts(line: str, *, success: str) -> Iterator[tuple[str, str]]:
     summary = _PAGE_SUMMARY.match(line)
-    if summary is None:
-        yield "", line
-        return
-
-    yield success, summary.group()
-    yield "", line[summary.end() :]
-
-
-def _bucket_parts(line: str, *, success: str) -> Iterator[tuple[str, str]]:
-    summary = _BUCKET_PAGE_SUMMARY.match(line)
-    if summary is None:
-        yield "", line
-        return
-
-    yield success, summary.group()
-    yield "", line[summary.end() :]
-
-
-def _version_parts(line: str, *, success: str) -> Iterator[tuple[str, str]]:
-    summary = _VERSION_PAGE_SUMMARY.match(line)
     if summary is None:
         yield "", line
         return
@@ -187,14 +167,8 @@ def report_parts(message: str, *, success: str) -> Iterator[tuple[str, str]]:
 
     if title.startswith("Node status · "):
         yield from _titled_parts(title, lines, _status_parts)
-    elif title.startswith("AE partition"):
-        rows = partial(_partition_parts, success=success)
-        yield from _titled_parts(title, lines, rows)
-    elif title.startswith("AE bucket"):
-        rows = partial(_bucket_parts, success=success)
-        yield from _titled_parts(title, lines, rows)
-    elif title.startswith("AE version"):
-        rows = partial(_version_parts, success=success)
+    elif title.startswith(("AE partition", "AE bucket", "AE version", "Members · ")):
+        rows = partial(_page_parts, success=success)
         yield from _titled_parts(title, lines, rows)
     elif title in {
         "Written",

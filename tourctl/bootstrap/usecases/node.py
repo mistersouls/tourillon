@@ -21,9 +21,38 @@ from cyclopts import App, Parameter
 from tourctl.bootstrap.terminal import progress_writer
 from tourctl.bootstrap.usecases.common import GlobalOptions
 from tourctl.core import node_status
+from tourctl.core.node_list import node_list
 from tourctl.core.node_operation import OperationOutput, node_operation
 
 node_app = App(name="node", help="Node lifecycle and inspection commands.")
+
+
+@node_app.command(name="list")
+async def node_list_command(
+    address: str,
+    *,
+    limit: int = 20,
+    cursor: str | None = None,
+    json: bool = False,
+    opts: GlobalOptions | None = None,
+) -> str:
+    """List one page of members known to the observer.
+
+    :param address: Peer address of the observer whose members to list.
+    :param limit: Maximum number of members to display (1–128).
+    :param cursor: Continue after the member ID returned by the previous page.
+    :param json: Print the structured page instead of text.
+    :param opts: Client configuration and context.
+    """
+    opts = opts or GlobalOptions()
+    return await node_list(
+        address,
+        limit,
+        cursor,
+        as_json=json,
+        tourconf=opts.tourconf,
+        context_name=opts.context,
+    )
 
 
 @node_app.command(name="status")

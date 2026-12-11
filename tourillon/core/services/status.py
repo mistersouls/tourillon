@@ -14,14 +14,19 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable
+from heapq import nsmallest
+from operator import attrgetter
 from typing import Any
 
 from tourillon.core.ae.reconciler import AeReconciler
 from tourillon.core.ae.view import build_view
 from tourillon.core.gossip.gossiper import Gossiper
 from tourillon.core.gossip.topology import Topology, TopologyManager
+from tourillon.core.models.member import Member
 from tourillon.core.models.state import NodeState
 from tourillon.core.partition.partitioner import Partitioner
+from tourillon.core.probe.detector import PeerFailureDetector
+from tourlib.models.members import MemberEntry, NodeListPage, NodeListRequest
 from tourlib.models.status import Failure, GossipStatus, NodeStatus, RingStatus
 
 
@@ -43,6 +48,7 @@ class NodeStatusReporter:
         partitioner: Partitioner,
         topologymgr: TopologyManager,
         replication_factor: int,
+        failure_detector: Callable[[str], PeerFailureDetector | None],
     ) -> None:
         self._node_id = node_id
         self._address = address
@@ -52,6 +58,7 @@ class NodeStatusReporter:
         self._partitioner = partitioner
         self._topologymgr = topologymgr
         self._rf = replication_factor
+        self._failure_detector = failure_detector
 
     async def status(self) -> NodeStatus:
         state = await self._load_state()
@@ -67,6 +74,30 @@ class NodeStatusReporter:
             ring=ring,
             gossip=self._gossip(len(topology.registry)),
             replica=self._reconciler.status(),
+        )
+
+    async def list_members(self, request: NodeListRequest) -> NodeListPage:
+        topology = await self._topologymgr.snapshot()
+        candidates = (
+            member
+            for member in topology.registry
+            if request.cursor is None or member.node_id > request.cursor
+        )
+        page = nsmallest(request.limit + 1, candidates, key=attrgetter("node_id"))
+        members = tuple(self._member_entry(member) for member in page[: request.limit])
+        cursor = members[-1].node_id if len(page) > request.limit else None
+
+        return NodeListPage(self._node_id, members, cursor)
+
+    def _member_entry(self, member: Member) -> MemberEntry:
+        probe = None
+
+        if member.node_id != self._node_id:
+            detector = self._failure_detector(member.node_id)
+            probe = detector.status().name if detector is not None else "UNKNOWN"
+
+        return MemberEntry(
+            member.node_id, member.peer_address, member.phase.name, probe, member.epoch
         )
 
     def _ring(self, topology: Topology) -> RingStatus:

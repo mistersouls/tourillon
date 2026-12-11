@@ -18,6 +18,7 @@ from tourillon.bootstrap.deps import get_manager, peer_dispatcher
 from tourillon.core.exceptions import DrainError, JoinError
 from tourlib.envelope import Envelope, replay_envelope
 from tourlib.handle import DictReplier, MalformedError
+from tourlib.models.members import NodeListRequest
 from tourlib.models.node import (
     DrainRequest,
     JoinRequest,
@@ -30,6 +31,24 @@ from tourlib.port import Serializer
 
 dispatcher = peer_dispatcher()
 _HEARTBEAT_SECONDS = 10.0
+
+
+@dispatcher.on("node.list")
+async def list_members(request: Envelope) -> AsyncIterator[Envelope]:
+    if request.mode != Envelope.MODE_RPC:
+        return
+
+    manager = get_manager()
+    replier = DictReplier(manager.serializer, request)
+
+    try:
+        query = replier.decode(NodeListRequest)
+    except MalformedError as exc:
+        yield _reply(request, manager.serializer, NodeRejected(str(exc)))
+        return
+
+    page = await manager.list_members(query)
+    yield replier.reply("node.list.accept", page)
 
 
 @dispatcher.on("node.status")

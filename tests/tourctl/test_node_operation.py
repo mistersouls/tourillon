@@ -31,6 +31,7 @@ from tourctl.core.interactive import InteractiveClientSession
 from tourctl.core.node_operation import _render
 from tourctl.core.peer import peer_session
 from tourlib.exceptions import ResponseTimeoutError, UnknownContextError
+from tourlib.models.members import MemberEntry, NodeListPage, NodeListRequest
 from tourlib.models.node import (
     DrainRequest,
     JoinRequest,
@@ -91,6 +92,60 @@ def test_acceptance_is_pending_and_points_to_a_working_status_command(
         node.join.assert_called_once_with(JoinRequest(("a:7001", "b:7001")))
     else:
         node.drain.assert_called_once_with(DrainRequest())
+
+
+def test_list_renders_local_probe_and_continuation(
+    node: MagicMock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    node.list_members.return_value = NodeListPage(
+        "b", (MemberEntry("b", ADDRESS, "READY", None, 2),), "b"
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        main(["node", "list", ADDRESS, "--limit", "1", "--cursor", "a"])
+
+    assert exc.value.code == 0
+    title, _, header, row, _, summary = capsys.readouterr().out.splitlines()
+    assert title == "Members · observer: b"
+    assert header.split() == ["Node", "Address", "Phase", "Probe", "Epoch"]
+    assert row.split() == ["b", ADDRESS, "READY", "—", "2"]
+    assert summary == "1 member displayed · next cursor: b"
+    node.list_members.assert_awaited_once_with(NodeListRequest(1, "a"))
+
+
+@pytest.mark.parametrize(
+    ("error", "hint"),
+    [
+        (
+            RequestRejectedError("node.list", {"message": "offline"}),
+            "Node list rejected: offline",
+        ),
+        (ConnectionRefusedError(), "refused the node list connection"),
+    ],
+)
+def test_list_reports_observer_errors(
+    node: MagicMock, error: Exception, hint: str
+) -> None:
+    node.list_members.side_effect = error
+
+    with pytest.raises(SystemExit, match=hint):
+        main(["node", "list", ADDRESS])
+
+
+def test_list_requires_address_before_connecting(
+    node: MagicMock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(["node", "list", "--json"])
+
+    assert exc.value.code != 0
+    assert "address" in capsys.readouterr().err.lower()
+    node.list_members.assert_not_awaited()
+
+
+def test_list_rejects_an_invalid_limit_before_connecting() -> None:
+    with pytest.raises(SystemExit, match="Invalid node list options: limit"):
+        main(["node", "list", ADDRESS, "--limit", "0"])
 
 
 @pytest.mark.parametrize("action", ["join", "drain"])
@@ -265,6 +320,7 @@ async def test_peer_session_reuses_switches_and_closes_explicit_targets(
     peer.is_connected = True
     peer.node = MagicMock(spec=NodeService)
     peer.node.drain.side_effect = _accepted
+    peer.node.list_members.return_value = NodeListPage("first", (), None)
     peer.status = MagicMock(spec=StatusService)
     peer.status.status = AsyncMock(return_value=make_node_status())
 
@@ -289,8 +345,13 @@ async def test_peer_session_reuses_switches_and_closes_explicit_targets(
             ("close", "first:7001"),
             ("open", "second:7001"),
         ]
+        assert await _dispatch_line(app, shell, "/node list first:7001", output)
+        assert "No members on this page." in capsys.readouterr().out
+        assert await _dispatch_line(app, shell, "/node list first:7001 --json", output)
+        assert actions[-2:] == [("close", "second:7001"), ("open", "first:7001")]
 
-    assert actions[-1] == ("close", "second:7001")
+    assert actions[-1] == ("close", "first:7001")
+    assert peer.node.list_members.await_count == 2
     assert peer.node.drain.call_count == 2
     peer.status.status.assert_awaited_once()
 

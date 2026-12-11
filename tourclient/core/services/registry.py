@@ -50,7 +50,7 @@ SERVICE_REGISTRY: dict[str, ServiceRegistration] = {
     ),
     "node": ServiceRegistration(
         name="node",
-        # Join/drain expose one event stream, bounded by admission or completion.
+        # Membership pages and join/drain operations use the peer endpoint only.
         supported_endpoints=frozenset(["peer"]),  # type: ignore[arg-type]
         factory=NodeService,
     ),

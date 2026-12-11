@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Callable
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -21,8 +23,10 @@ from tourillon.core.gossip.topology import TopologyManager
 from tourillon.core.models.member import Member, MemberPhase
 from tourillon.core.models.state import NodeState
 from tourillon.core.partition.partitioner import Partitioner
+from tourillon.core.probe.detector import PeerFailureDetector, PeerStatus
 from tourillon.core.services.status import NodeStatusReporter, _intervals
 from tourillon.core.spaces.hashspace import HashSpace
+from tourlib.models.members import MemberEntry, NodeListRequest
 from tourlib.models.status import Failure, ReplicaStatus, RingStatus
 
 pytestmark = pytest.mark.tourillon
@@ -87,6 +91,7 @@ def _reporter(
     replication_factor: int = 1,
     gossiper: _Gossiper | None = None,
     phase: MemberPhase = MemberPhase.READY,
+    failure_detector: Callable[[str], PeerFailureDetector | None] = lambda _: None,
 ) -> NodeStatusReporter:
     async def load_state() -> NodeState:
         return NodeState(node_id=node_id, phase=phase, epoch=3)
@@ -100,7 +105,39 @@ def _reporter(
         partitioner=Partitioner(hashspace=HashSpace(bits=8), pshift=4, gshift=1),
         topologymgr=topologymgr,
         replication_factor=replication_factor,
+        failure_detector=failure_detector,
     )
+
+
+async def test_member_pages_use_registry_order_by_id_and_only_observe_returned_peers(
+    topologymgr: TopologyManager,
+) -> None:
+    await topologymgr.apply_member(_member("node-0", (), MemberPhase.IDLE))
+    detector = Mock(spec=PeerFailureDetector)
+    detector.status.return_value = PeerStatus.SUSPECT
+    lookup = Mock(side_effect={"node-0": None, "node-b": detector, "node-c": None}.get)
+    reporter = _reporter("node-a", topologymgr, failure_detector=lookup)
+
+    first = await reporter.list_members(NodeListRequest(limit=2))
+
+    assert first.observer == "node-a"
+    assert first.members == (
+        MemberEntry("node-0", "node-0:9000", "IDLE", "UNKNOWN", 3),
+        MemberEntry("node-a", "node-a:9000", "READY", None, 3),
+    )
+    assert first.cursor == "node-a"
+    lookup.assert_called_once_with("node-0")
+
+    last = await reporter.list_members(NodeListRequest(2, first.cursor))
+
+    assert last.members == (
+        MemberEntry("node-b", "node-b:9000", "READY", "SUSPECT", 3),
+        MemberEntry("node-c", "node-c:9000", "DRAINING", "UNKNOWN", 3),
+    )
+    assert last.cursor is None
+
+    empty = await reporter.list_members(NodeListRequest(2, "node-z"))
+    assert empty.members == () and empty.cursor is None
 
 
 async def test_status_reports_identity_replicated_pids_and_counters(

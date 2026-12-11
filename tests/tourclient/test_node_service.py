@@ -29,6 +29,7 @@ from tourillon.core.transports.server import EnvelopeServer
 from tourlib.adapter import MsgPackSerializer
 from tourlib.envelope import Envelope, replay_envelope
 from tourlib.exceptions import ResponseError, ResponseTimeoutError
+from tourlib.models.members import MemberEntry, NodeListPage, NodeListRequest
 from tourlib.models.node import (
     DrainRequest,
     JoinRequest,
@@ -72,7 +73,7 @@ async def peer(
             yield replay_envelope(request=request, kind=kind, payload=payload)
 
     server = await start_envelope_server(
-        {"node.join": handle, "node.drain": handle}, server_ssl
+        {"node.join": handle, "node.drain": handle, "node.list": handle}, server_ssl
     )
     host, port = server.endpoint
     transport = Transport(f"{host}:{port}", client_ssl, serializer)
@@ -84,6 +85,77 @@ async def peer(
     finally:
         await transport.close()
         await server.stop()
+
+
+async def test_list_requests_a_single_page_after_member_id(peer: _Peer) -> None:
+    page = NodeListPage("b", (MemberEntry("b", "b:7000", "READY", None, 2),), "b")
+    peer.replies.append(("node.list.accept", page.to_dict()))
+
+    assert await peer.node.list_members(NodeListRequest(1, "a")) == page
+    (request,) = peer.requests
+    assert request.kind == "node.list"
+    assert MsgPackSerializer.decode(request.payload) == {"cursor": "a", "limit": 1}
+
+
+@pytest.mark.parametrize(
+    ("kind", "payload", "error", "message"),
+    [
+        (
+            "node.list.reject",
+            {"message": "unavailable"},
+            RequestRejectedError,
+            "unavailable",
+        ),
+        ("node.status.accept", {}, ResponseError, "unexpected node.list response"),
+        ("node.list.accept", {}, ResponseError, "invalid node.list response"),
+    ],
+)
+async def test_list_reports_rejected_or_unexpected_replies(
+    peer: _Peer, kind: str, payload: dict, error: type[Exception], message: str
+) -> None:
+    peer.replies.append((kind, payload))
+
+    with pytest.raises(error, match=message):
+        await peer.node.list_members(NodeListRequest())
+
+
+@pytest.mark.parametrize(
+    ("request_cursor", "ids", "next_cursor", "message"),
+    [
+        ("b", ("a",), None, "did not advance"),
+        (None, ("a", "b"), None, "exceeded the requested limit"),
+        (None, ("b", "a"), None, "ascending order"),
+        (None, ("a", "a"), None, "unique IDs"),
+        (None, ("a",), "b", "last member ID"),
+        (None, (), "a", "last member ID"),
+    ],
+)
+async def test_list_rejects_inconsistent_pages(
+    peer: _Peer,
+    request_cursor: str | None,
+    ids: tuple[str, ...],
+    next_cursor: str | None,
+    message: str,
+) -> None:
+    members = [
+        {
+            "node_id": node,
+            "address": f"{node}:7000",
+            "phase": "READY",
+            "probe": "ALIVE",
+            "epoch": 1,
+        }
+        for node in ids
+    ]
+    peer.replies.append(
+        (
+            "node.list.accept",
+            {"observer": "self", "members": members, "cursor": next_cursor},
+        )
+    )
+
+    with pytest.raises(ResponseError, match=message):
+        await peer.node.list_members(NodeListRequest(1, request_cursor))
 
 
 async def test_join_sends_one_rpc_keeps_seeds_and_hides_heartbeats(

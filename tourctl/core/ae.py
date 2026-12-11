@@ -28,7 +28,7 @@ from tourclient.exception import RequestRejectedError, UnknownServiceError
 from tourctl.core.error import ErrorProfile, handle_error, raise_user_error
 from tourctl.core.node_operation import OperationOutput
 from tourctl.core.peer import peer_service
-from tourctl.core.render import render_json
+from tourctl.core.render import render_json, render_table
 from tourlib.exceptions import EnvelopeError, ResponseError
 from tourlib.models.ae import (
     BucketDetail,
@@ -601,7 +601,7 @@ def render_partition(detail: PartitionDetail) -> str:
         rows.append((replica.node_id, _root_label(replica), relation))
 
     if rows:
-        lines.extend(_table(("Replica", "Root", "Vs reference"), rows))
+        lines.extend(render_table(("Replica", "Root", "Vs reference"), rows))
 
     if detail.incomplete:
         lines.extend(["", "Replica observations are incomplete."])
@@ -630,7 +630,7 @@ def render_buckets(page: BucketListPage) -> str:
         )
 
     if rows:
-        lines.extend(_table(("ID", "Bucket", "Replica"), rows))
+        lines.extend(render_table(("ID", "Bucket", "Replica"), rows))
     else:
         lines.append("No buckets observed.")
 
@@ -667,7 +667,7 @@ def render_bucket(detail: BucketDetail) -> str:
         for index, replica in enumerate(detail.replicas)
     ]
     if rows:
-        lines.extend(_table(("Replica", "Bucket", "Vs reference"), rows))
+        lines.extend(render_table(("Replica", "Bucket", "Vs reference"), rows))
     if detail.incomplete:
         lines.extend(["", "Replica observations are incomplete."])
 
@@ -701,7 +701,7 @@ def render_versions(page: VersionsPage) -> str:
 
     if rows:
         lines.extend(
-            _table(
+            render_table(
                 ("Version", "Namespace", "Reference", "Replica comparison"),
                 rows,
             )
@@ -745,7 +745,7 @@ def render_version(page: VersionsPage, request: VersionRequest) -> str:
             )
             if version.replicas:
                 lines.extend(
-                    _table(
+                    render_table(
                         ("Replica", "Presence"),
                         [
                             (replica.node_id, _presence(replica.present))
@@ -814,19 +814,7 @@ def _list_rows(page: PartitionsPage) -> list[str]:
         )
         rows.append((str(entry.pid), root, replicas or "no expected replicas"))
 
-    return _table(("Partition", "Reference root", "Replicas"), rows)
-
-
-def _table(headers: tuple[str, ...], rows: list[tuple[str, ...]]) -> list[str]:
-    table = (headers, *rows)
-    widths = [max(map(len, column)) for column in zip(*table, strict=True)]
-
-    return [
-        "    ".join(
-            value.ljust(width) for value, width in zip(row, widths, strict=True)
-        ).rstrip()
-        for row in table
-    ]
+    return render_table(("Partition", "Reference root", "Replicas"), rows)
 
 
 def _page_summary(page: PartitionsPage) -> list[str]:

@@ -22,3 +22,15 @@ class JsonDocument(str):
 
 def render_json(value: Any) -> JsonDocument:
     return JsonDocument(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True))
+
+
+def render_table(headers: tuple[str, ...], rows: list[tuple[str, ...]]) -> list[str]:
+    table = (headers, *rows)
+    widths = [max(map(len, column)) for column in zip(*table, strict=True)]
+
+    return [
+        "    ".join(
+            value.ljust(width) for value, width in zip(row, widths, strict=True)
+        ).rstrip()
+        for row in table
+    ]

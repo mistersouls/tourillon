@@ -123,6 +123,7 @@ def test_interactive_prompt_has_history_and_tab_completion() -> None:
         ("/get ", 5, []),
         ("/help get ", 10, []),
         ("/node j", 7, ["oin "]),
+        ("/node l", 7, ["ist "]),
         ("/node drain", 11, [" "]),
         ("/help node d", 12, ["rain"]),
         ("/ae p", 5, ["artitions ", "artition "]),
@@ -385,6 +386,8 @@ async def test_interactive_dispatch_handles_help_exit_and_context_options(
     [
         ("/node", "Node lifecycle"),
         ("/node drain --help", "--wait"),
+        ("/help node list", "--cursor"),
+        ("/node list", "ADDRESS"),
         ("/help node join", "--seeds"),
         ("/ae", "Replica anti-entropy diagnostics"),
         ("/ae partitions --help", "ADDRESS"),

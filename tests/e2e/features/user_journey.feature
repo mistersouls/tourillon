@@ -14,6 +14,7 @@ Feature: Operate a real Tourillon database through its command-line tools
     And reference data written before any other node joins
     When I configure and start node B and request that it join node A
     Then both nodes converge to the same stable ready membership
+    And I can page through both members from the observer of my choice
     And pre-join data including transferred partitions is readable through both nodes
     When I write through B, update through A and delete through B
     Then both nodes return the exact surviving values and no deleted value

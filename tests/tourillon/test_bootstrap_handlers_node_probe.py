@@ -20,6 +20,7 @@ from tests.helpers.status import make_node_status
 from tourillon.core.exceptions import DrainError, JoinError
 from tourlib.adapter import MsgPackSerializer
 from tourlib.envelope import Envelope, build_envelope
+from tourlib.models.members import NodeListPage, NodeListRequest
 from tourlib.models.status import StatusRequest
 
 
@@ -33,11 +34,48 @@ class _ManagerStub:
     async def status(self):
         return make_node_status(node_id=self.node_id)
 
+    async def list_members(self, request: NodeListRequest) -> NodeListPage:
+        assert request == NodeListRequest(limit=2, cursor="a")
+        return NodeListPage(self.node_id, (), None)
+
     async def join(self, seeds: list[str]) -> None:
         self.join_calls.append(seeds)
 
     async def drain(self) -> None:
         self.drain_calls += 1
+
+
+@pytest.mark.tourillon
+@pytest.mark.parametrize(
+    ("document", "outcome"),
+    [
+        ({"limit": 2, "cursor": "a"}, "accept"),
+        ({"limit": True, "cursor": None}, "reject"),
+        ({"limit": 129, "cursor": None}, "reject"),
+        ({"limit": 1}, "reject"),
+        ({"limit": 1, "cursor": ""}, "reject"),
+    ],
+)
+async def test_node_list_returns_one_correlated_page_or_rejection(
+    monkeypatch: pytest.MonkeyPatch, document: dict, outcome: str
+) -> None:
+    manager = _ManagerStub()
+    monkeypatch.setattr(node_handler, "get_manager", lambda: manager)
+    request = build_envelope(
+        kind="node.list",
+        payload=manager.serializer.encode(document),
+        schema_id=manager.serializer.schema_id,
+    )
+
+    (response,) = [item async for item in node_handler.list_members(request)]
+
+    assert response.kind == f"node.list.{outcome}"
+    assert response.correlation_id == request.correlation_id
+    payload = manager.serializer.decode(response.payload)
+    if outcome == "accept":
+        assert payload == {"observer": "node-local", "members": [], "cursor": None}
+    else:
+        assert "malformed node.list payload" in payload["message"]
 
 
 @pytest.mark.tourillon

@@ -38,6 +38,7 @@ from tourillon.core.services.storage import StorageService
 from tourillon.core.spaces.hashspace import HashSpace
 from tourillon.core.storage.local import LocalStore
 from tourillon.core.transports.dispatcher import Dispatcher
+from tourlib.models.members import NodeListPage, NodeListRequest
 from tourlib.models.status import NodeStatus
 from tourlib.port import Persistence, Serializer
 
@@ -117,6 +118,7 @@ class Manager:
             partitioner=self._partitioner,
             topologymgr=self._topologymgr,
             replication_factor=config.placement.replication_factor,
+            failure_detector=self._peer_pool.failure_detector,
         )
         self._gossip = GossipService(
             node_id=self._config.node.id,
@@ -284,6 +286,9 @@ class Manager:
 
     async def status(self) -> NodeStatus:
         return await self._reporter.status()
+
+    async def list_members(self, request: NodeListRequest) -> NodeListPage:
+        return await self._reporter.list_members(request)
 
     async def join(self, seeds: list[str] | None = None) -> MembershipOperation:
         return await self._lifecycle.join(seeds=seeds)

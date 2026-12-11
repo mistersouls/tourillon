@@ -41,7 +41,7 @@ from tourctl.core.interactive import InteractiveClientSession
 from tourctl.core.peer import peer_session
 
 _INTERACTIVE_COMMANDS = ("put", "get", "delete", "repair", "node", "ae")
-_NODE_COMMANDS = ("join", "drain", "status")
+_NODE_COMMANDS = ("join", "drain", "status", "list")
 _AE_COMMANDS = ("partitions", "partition")
 _COMMANDS_WITH_ARGUMENTS = (*(f"/{name}" for name in _INTERACTIVE_COMMANDS), "/help")
 _PROMPT_COMMANDS = (*_COMMANDS_WITH_ARGUMENTS, "/exit", "/quit")

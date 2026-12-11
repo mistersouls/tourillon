@@ -40,6 +40,7 @@ from tourctl.core.ae import (
 )
 from tourctl.core.interactive import UNKNOWN_RESULT, SessionNotice
 from tourctl.core.kv import use_kv_service
+from tourctl.core.node_list import render_members
 from tourctl.core.node_operation import OperationOutput
 from tourctl.core.render import render_json
 from tourctl.core.status import render_status
@@ -56,6 +57,7 @@ from tourlib.models.ae import (
     VersionReplica,
     VersionsPage,
 )
+from tourlib.models.members import MemberEntry, NodeListPage
 
 pytestmark = pytest.mark.tourctl
 
@@ -381,6 +383,26 @@ def test_ae_versions_report_matches_bucket_title_and_summary_styles(
     )
     assert title.bold and title.color is None
     assert summary.bold and summary.color.number == Color.parse("green").number
+
+
+def test_member_list_highlights_only_title_and_count(terminal: TerminalStream) -> None:
+    page = NodeListPage(
+        "self", (MemberEntry("self", "self:9000", "READY", None, 2),), "self"
+    )
+
+    with redirect_stdout(terminal):
+        result = terminal_result(render_members(page))
+
+    assert isinstance(result, Text)
+    console = Console()
+    title = result.get_style_at_offset(console, result.plain.index("Members"))
+    count = result.get_style_at_offset(
+        console, result.plain.index("1 member displayed")
+    )
+    assert title.bold and title.color is None
+    assert count.bold and count.color.number == Color.parse("green").number
+    for value in ("observer: self", "READY", "next cursor: self"):
+        assert not result.get_style_at_offset(console, result.plain.index(value))
 
 
 @pytest.mark.parametrize("interactive", [False, True])

@@ -21,6 +21,7 @@ from tourclient.exception import RequestRejectedError
 from tourlib import Serializer
 from tourlib.envelope import Envelope
 from tourlib.exceptions import ResponseError
+from tourlib.models.members import NodeListPage, NodeListRequest
 from tourlib.models.node import (
     DrainRequest,
     JoinRequest,
@@ -59,6 +60,25 @@ class NodeService:
     def __init__(self, transport: Transport, serializer: Serializer) -> None:
         self._transport = transport
         self._serializer = serializer
+
+    async def list_members(self, request: NodeListRequest) -> NodeListPage:
+        response = await self._transport.request(kind="node.list", document=request)
+
+        if response.kind == "node.list.reject":
+            rejection = self._decode("list", response, ("reject",))
+            assert isinstance(rejection, NodeRejected)
+            raise RequestRejectedError("node.list", {"message": rejection.message})
+
+        if response.kind != "node.list.accept" or response.mode != Envelope.MODE_RPC:
+            raise ResponseError(f"unexpected node.list response: {response.kind}")
+
+        try:
+            page = NodeListPage.from_dict(self._serializer.decode(response.payload))
+            page.validate_for(request)
+        except (ValueError, TypeError) as exc:
+            raise ResponseError(f"invalid node.list response: {exc}") from exc
+
+        return page
 
     def join(self, request: JoinRequest) -> AsyncGenerator[NodeOperationEvent]:
         """Submit once; stop at acceptance or, with wait, the terminal outcome."""
