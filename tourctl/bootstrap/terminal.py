@@ -30,6 +30,7 @@ from tourctl.core.render import JsonDocument
 from tourctl.core.status import STATUS_LABEL_WIDTH
 
 _PAGE_SUMMARY = re.compile(r"\d+ partitions displayed · [\d,]+ scanned")
+_BUCKET_PAGE_SUMMARY = re.compile(r"\d+ buckets displayed")
 
 
 def supports_style(stream: TextIO) -> bool:
@@ -145,6 +146,16 @@ def _partition_parts(line: str, *, success: str) -> Iterator[tuple[str, str]]:
     yield "", line[summary.end() :]
 
 
+def _bucket_parts(line: str, *, success: str) -> Iterator[tuple[str, str]]:
+    summary = _BUCKET_PAGE_SUMMARY.match(line)
+    if summary is None:
+        yield "", line
+        return
+
+    yield success, summary.group()
+    yield "", line[summary.end() :]
+
+
 def _titled_parts(
     title: str,
     lines: list[str],
@@ -167,6 +178,9 @@ def report_parts(message: str, *, success: str) -> Iterator[tuple[str, str]]:
         yield from _titled_parts(title, lines, _status_parts)
     elif title.startswith("AE partition"):
         rows = partial(_partition_parts, success=success)
+        yield from _titled_parts(title, lines, rows)
+    elif title.startswith("AE bucket"):
+        rows = partial(_bucket_parts, success=success)
         yield from _titled_parts(title, lines, rows)
     elif title in {
         "Written",

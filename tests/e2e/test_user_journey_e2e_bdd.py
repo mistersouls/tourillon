@@ -156,6 +156,41 @@ def empty_partition_detail(journey: Journey) -> None:
     assert "next cursor" not in auto_page
 
 
+@when("I list and inspect an empty bucket through the observer")
+def inspect_bucket_cells(journey: Journey) -> None:
+    node = journey.nodes["A"]
+    listing = journey.ctl_result(
+        node,
+        "ae",
+        "buckets",
+        node.peer,
+        "0",
+        "--limit",
+        "1",
+    )
+    assert listing.returncode == 0, listing.stdout + listing.stderr
+    journey.observations["bucket-list"] = listing.stdout
+
+    detail = journey.ctl_result(node, "ae", "bucket", node.peer, "0", "0")
+    assert detail.returncode == 0, detail.stdout + detail.stderr
+    journey.observations["bucket-detail"] = detail.stdout
+
+
+@then("the bucket list reports no observed buckets")
+def empty_bucket_listed(journey: Journey) -> None:
+    output = journey.observations["bucket-list"]
+    assert "AE buckets · partition: 0" in output
+    assert "No buckets observed." in output
+
+
+@then("the bucket detail reports its single replica as absent")
+def empty_bucket_detail(journey: Journey) -> None:
+    output = journey.observations["bucket-detail"]
+    assert "AE bucket 0 · partition 0" in output
+    assert "Result:     absent" in output
+    assert re.search(r"^A\s+—\s+reference$", output, re.MULTILINE)
+
+
 @given("reference data written before any other node joins")
 def references(journey: Journey) -> None:
     for index in range(12):

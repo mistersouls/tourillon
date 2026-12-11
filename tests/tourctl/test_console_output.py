@@ -31,13 +31,17 @@ from tourclient import KvService
 from tourctl.bootstrap.console_output import ConsoleOutput
 from tourctl.bootstrap.main import main
 from tourctl.bootstrap.terminal import progress_writer, terminal_result
-from tourctl.core.ae import render_page, render_partition
+from tourctl.core.ae import render_bucket, render_buckets, render_page, render_partition
 from tourctl.core.interactive import UNKNOWN_RESULT, SessionNotice
 from tourctl.core.kv import use_kv_service
 from tourctl.core.node_operation import OperationOutput
 from tourctl.core.render import render_json
 from tourctl.core.status import render_status
 from tourlib.models.ae import (
+    BucketDetail,
+    BucketEntry,
+    BucketListPage,
+    BucketReplica,
     PartitionDetail,
     PartitionRoots,
     PartitionsPage,
@@ -276,6 +280,61 @@ def test_ae_partition_summary_highlights_counts_but_not_cursor(
 
     for value in ("next cursor: 41", "incomplete observations"):
         assert not text.get_style_at_offset(console, text.plain.index(value))
+
+
+@pytest.mark.parametrize("detail", [False, True])
+def test_ae_bucket_report_emphasizes_its_title_not_its_cells(
+    detail: bool, terminal: TerminalStream
+) -> None:
+    cell = bytes(8) + b"\x01" + bytes(15)
+    replica = BucketReplica("node-1", cell)
+    if detail:
+        report = render_bucket(BucketDetail("node-1", 42, 18, (replica,)))
+    else:
+        report = render_buckets(
+            BucketListPage(
+                "node-1",
+                42,
+                ("node-1",),
+                (BucketEntry(18, (replica,)),),
+                None,
+                False,
+            )
+        )
+
+    with redirect_stdout(terminal):
+        result = terminal_result(report)
+
+    assert isinstance(result, Text)
+    console = Console()
+    title = "AE bucket 18" if detail else "AE buckets"
+    style = result.get_style_at_offset(console, result.plain.index(title))
+    assert style.bold and style.color is None
+
+    for value in ("node-1", "Replica", cell[8:].hex()):
+        assert not result.get_style_at_offset(console, result.plain.index(value))
+
+
+def test_ae_bucket_page_summary_highlights_count_but_not_cursor(
+    terminal: TerminalStream,
+) -> None:
+    entry = BucketEntry(18, (BucketReplica("node-1", None, "timeout"),))
+    page = BucketListPage("node-1", 42, ("node-1",), (entry,), 18, True)
+    report = render_buckets(page)
+
+    with redirect_stdout(terminal):
+        result = terminal_result(report)
+
+    assert isinstance(result, Text)
+    console = Console()
+    summary = result.get_style_at_offset(
+        console, result.plain.index("1 buckets displayed")
+    )
+    assert summary.bold and summary.color is not None
+    assert summary.color.number == Color.parse("green").number
+    assert not result.get_style_at_offset(
+        console, result.plain.index("next cursor: 18")
+    )
 
 
 @pytest.mark.parametrize("interactive", [False, True])

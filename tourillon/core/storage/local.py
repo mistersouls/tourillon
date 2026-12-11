@@ -271,10 +271,17 @@ class LocalStore:
         return roots
 
     async def list_buckets(
-        self, pid: int, after: int | None = None, limit: int = 64
+        self,
+        pid: int,
+        after: int | None = None,
+        limit: int = 64,
+        *,
+        reverse: bool = False,
     ) -> list[tuple[int, DigestCell]]:
         async with self._pid_session(pid=pid) as session:
-            return await session.list_buckets(pid=pid, after=after, limit=limit)
+            return await session.list_buckets(
+                pid=pid, after=after, limit=limit, reverse=reverse
+            )
 
     async def buckets_until(
         self,

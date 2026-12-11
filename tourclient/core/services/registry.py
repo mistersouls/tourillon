@@ -55,6 +55,7 @@ SERVICE_REGISTRY: dict[str, ServiceRegistration] = {
         factory=NodeService,
     ),
     "ae": ServiceRegistration(
+        # The public service sends aediag.* requests; ae.* is reserved for peer sync.
         name="ae",
         supported_endpoints=frozenset(["peer"]),  # type: ignore[arg-type]
         factory=AeService,

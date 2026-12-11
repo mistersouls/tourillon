@@ -213,14 +213,23 @@ class Session:
         return [Root.from_kv(pair) for pair in page]
 
     async def list_buckets(
-        self, pid: int, after: int | None = None, limit: int = 64
+        self,
+        pid: int,
+        after: int | None = None,
+        limit: int = 64,
+        *,
+        reverse: bool = False,
     ) -> list[tuple[int, DigestCell]]:
         if limit < 1:
             raise ValueError(f"limit must be >= 1, got {limit}")
 
         start = None if after is None else Bucket(pid=pid, id=after).to_bytes()
         result = self._txn.list(
-            Keyspace.META, prefix=Bucket.prefix(pid), start=start, limit=limit
+            Keyspace.META,
+            prefix=Bucket.prefix(pid),
+            start=start,
+            limit=limit,
+            reverse=reverse,
         )
         page = await result.get()
         return [Bucket.from_kv(pair) for pair in page]

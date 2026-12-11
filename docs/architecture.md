@@ -54,7 +54,7 @@ Shutdown is ordered: `NodeLifecycle.stop()` (client server → join and drain ta
 
 | Server | Bind | Dispatcher | Traffic |
 | --- | --- | --- | --- |
-| Peer | `servers.peer.bind` | `peer_dispatcher()` | `gossip.*`, `replication.*`, `ae.*`, `node.*`, `probe.*` |
+| Peer | `servers.peer.bind` | `peer_dispatcher()` | `gossip.*`, `replication.*`, `ae.*`, `aediag.*`, `node.*`, `probe.*` |
 | Client | `servers.client.bind` | `client_dispatcher()` | `kv.*`, `probe.*` |
 
 The peer server starts first; the client server only opens once the node has joined and reached `READY`, so clients are never routed to a node that cannot serve them.
@@ -245,7 +245,8 @@ address hashes outside the scoped partition. Pull likewise refuses foreign
 records rather than applying them.
 
 The peer-only `ae` service exposes read-only operator diagnostics through
-separate `ae.partitions` and `ae.partition` operations.
+`aediag.partitions` and `aediag.buckets` for lists, and `aediag.partition`
+and `aediag.bucket` for individual details.
 The observer uses its local replica view and the existing `ae.roots` exchange
 to report partition roots; it does not alter reconciliation or repair state.
 `tourctl ae partitions` follows returned cursors until its result limit, the
@@ -370,10 +371,10 @@ Handlers are async generators registered once per kind on the peer or client dis
 | `kv` | client, peer | `kv.put` / `kv.get` / `kv.delete` / `kv.repair` |
 | `node` | peer | `node.join`, `node.drain` (RPC event streams ending at admission or completion) |
 | `status` | peer | `node.status` → `node.status.accept` (one report for the target node) |
+| `ae` | peer | `aediag.partitions`, `aediag.partition`, `aediag.buckets`, `aediag.bucket` |
 
 `gossip.*`, `replication.*` and AE synchronization operations are internal to
-the cluster and deliberately have no client service. The operator-facing
-`ae.partitions` and `ae.partition` diagnostics use the peer-only `ae` service.
+the cluster and deliberately have no client service.
 
 `tourctl` builds on those services with cyclopts commands (`probe ping`, `node status`, `node join`, `node drain`, `put`, `get`, `delete`, `repair`). Running it without a command in a terminal opens an interactive console. `/put`, `/get`, `/delete` and `/repair` reuse a client session, report the responding node id, and reconnect without replaying a failed request. `/node join`, `/node drain` and `/node status` require an explicit peer address. They open a separate peer connection on demand, reuse it for that address, and close it before switching targets. They do not require a healthy KV connection. In-session prompt history supports arrow navigation and Ctrl+R search, while Tab completes slash commands and `/help` topics. Script commands keep their one-command session. Commands stay thin; rendering and error mapping live in `tourctl/core/`, which translates configuration, TLS/connectivity and protocol failures into actionable `SystemExit` messages instead of tracebacks.
 If several completions match, Tab inserts only their common prefix and shows the choices. Type another letter to narrow the list, or select with the arrow keys and accept with Tab. A completed command gets a trailing space if it takes an argument; `/exit`, `/quit` and completed `/help` topics do not.

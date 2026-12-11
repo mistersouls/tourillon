@@ -16,8 +16,19 @@ from cyclopts import App
 
 from tourctl.bootstrap.terminal import _finish_progress_line, progress_writer
 from tourctl.bootstrap.usecases.common import GlobalOptions
-from tourctl.core.ae import inspect_partition, inspect_partitions, parse_range
-from tourlib.models.ae import PartitionRequest, PartitionsRequest
+from tourctl.core.ae import (
+    inspect_bucket,
+    inspect_buckets,
+    inspect_partition,
+    inspect_partitions,
+    parse_range,
+)
+from tourlib.models.ae import (
+    BucketListRequest,
+    BucketRequest,
+    PartitionRequest,
+    PartitionsRequest,
+)
 
 ae_app = App(name="ae", help="Replica anti-entropy diagnostics.")
 
@@ -99,6 +110,74 @@ async def partition(
         raise SystemExit(str(exc)) from None
 
     return await inspect_partition(
+        address,
+        request,
+        as_json=json,
+        tourconf=opts.tourconf,
+        context_name=opts.context,
+    )
+
+
+@ae_app.command(name="buckets")
+async def buckets(
+    address: str,
+    pid: int,
+    *,
+    limit: int = 20,
+    cursor: int | None = None,
+    json: bool = False,
+    opts: GlobalOptions | None = None,
+) -> str:
+    """List observed buckets in a partition.
+
+    :param address: Peer address of the observer node.
+    :param pid: Partition ID to inspect.
+    :param limit: Maximum number of buckets returned.
+    :param cursor: Resume below this bucket ID.
+    :param json: Print complete cells as JSON.
+    :param opts: Client configuration and context.
+    """
+    opts = opts or GlobalOptions()
+
+    try:
+        request = BucketListRequest(pid=pid, limit=limit, cursor=cursor)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+
+    return await inspect_buckets(
+        address,
+        request,
+        as_json=json,
+        tourconf=opts.tourconf,
+        context_name=opts.context,
+    )
+
+
+@ae_app.command(name="bucket")
+async def bucket(
+    address: str,
+    pid: int,
+    bucket_id: int,
+    *,
+    json: bool = False,
+    opts: GlobalOptions | None = None,
+) -> str:
+    """Show one bucket's cell on every expected replica.
+
+    :param address: Peer address of the observer node.
+    :param pid: Partition ID to inspect.
+    :param bucket_id: Bucket ID to inspect.
+    :param json: Print complete cells as JSON.
+    :param opts: Client configuration and context.
+    """
+    opts = opts or GlobalOptions()
+
+    try:
+        request = BucketRequest(pid=pid, bucket_id=bucket_id)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+
+    return await inspect_bucket(
         address,
         request,
         as_json=json,

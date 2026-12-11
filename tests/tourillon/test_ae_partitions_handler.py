@@ -21,6 +21,10 @@ from tourillon.bootstrap.handlers import ae
 from tourillon.core.exceptions import AntiEntropyRejectError
 from tourlib.adapter import MsgPackSerializer
 from tourlib.models.ae import (
+    BucketDetail,
+    BucketListPage,
+    BucketListRequest,
+    BucketRequest,
     PartitionDetail,
     PartitionRequest,
     PartitionRoots,
@@ -54,6 +58,14 @@ class _Diagnostics:
             PartitionRoots(42, (ReplicaRoot("node-2", bytes(24)),)),
         )
 
+    async def buckets(self, request: BucketListRequest) -> BucketListPage:
+        self.request = request
+        return BucketListPage("observer", request.pid, ("node-2",), (), None, False)
+
+    async def bucket(self, request: BucketRequest) -> BucketDetail:
+        self.request = request
+        return BucketDetail("observer", request.pid, request.bucket_id, ())
+
 
 @pytest.mark.parametrize("valid", [True, False])
 async def test_ae_partitions_handler_replies_accept_or_reject(
@@ -65,7 +77,7 @@ async def test_ae_partitions_handler_replies_accept_or_reject(
     monkeypatch.setattr(ae, "get_manager", lambda: manager)
     document = PartitionsRequest(first=42, last=42).to_dict() if valid else {"pid": 42}
     request = make_envelope(
-        kind="ae.partitions",
+        kind="aediag.partitions",
         payload=serializer.encode(document),
     )
 
@@ -73,7 +85,7 @@ async def test_ae_partitions_handler_replies_accept_or_reject(
 
     assert len(responses) == 1
     assert responses[0].kind == (
-        "ae.partitions.accept" if valid else "ae.partitions.reject"
+        "aediag.partitions.accept" if valid else "aediag.partitions.reject"
     )
     assert responses[0].correlation_id == request.correlation_id
     payload = serializer.decode(responses[0].payload)
@@ -93,13 +105,15 @@ async def test_ae_partition_handler_replies_accept_or_reject(
     manager = SimpleNamespace(serializer=serializer, diagnostics=diagnostics)
     monkeypatch.setattr(ae, "get_manager", lambda: manager)
     document = PartitionRequest(42).to_dict() if valid else {}
-    request = make_envelope(kind="ae.partition", payload=serializer.encode(document))
+    request = make_envelope(
+        kind="aediag.partition", payload=serializer.encode(document)
+    )
 
     responses = [response async for response in ae.partition(request)]
 
     assert len(responses) == 1
     assert responses[0].kind == (
-        "ae.partition.accept" if valid else "ae.partition.reject"
+        "aediag.partition.accept" if valid else "aediag.partition.reject"
     )
     assert responses[0].correlation_id == request.correlation_id
     payload = serializer.decode(responses[0].payload)
@@ -107,5 +121,61 @@ async def test_ae_partition_handler_replies_accept_or_reject(
         assert payload["observer"] == "observer"
         assert payload["partition"]["pid"] == 42
         assert diagnostics.request == PartitionRequest(42)
+    else:
+        assert payload["code"] == AntiEntropyRejectError.INVALID
+
+
+@pytest.mark.parametrize("valid", [True, False])
+async def test_ae_inspect_buckets_handler_replies_accept_or_reject(
+    monkeypatch: pytest.MonkeyPatch, valid: bool
+) -> None:
+    serializer = MsgPackSerializer()
+    diagnostics = _Diagnostics()
+    manager = SimpleNamespace(serializer=serializer, diagnostics=diagnostics)
+    monkeypatch.setattr(ae, "get_manager", lambda: manager)
+    document = BucketListRequest(42).to_dict() if valid else {}
+    request = make_envelope(
+        kind="aediag.buckets",
+        payload=serializer.encode(document),
+    )
+
+    responses = [response async for response in ae.inspect_buckets(request)]
+
+    assert len(responses) == 1
+    assert responses[0].kind == (
+        "aediag.buckets.accept" if valid else "aediag.buckets.reject"
+    )
+    payload = serializer.decode(responses[0].payload)
+    if valid:
+        assert payload["pid"] == 42
+        assert diagnostics.request == BucketListRequest(42)
+    else:
+        assert payload["code"] == AntiEntropyRejectError.INVALID
+
+
+@pytest.mark.parametrize("valid", [True, False])
+async def test_ae_inspect_bucket_handler_replies_accept_or_reject(
+    monkeypatch: pytest.MonkeyPatch, valid: bool
+) -> None:
+    serializer = MsgPackSerializer()
+    diagnostics = _Diagnostics()
+    manager = SimpleNamespace(serializer=serializer, diagnostics=diagnostics)
+    monkeypatch.setattr(ae, "get_manager", lambda: manager)
+    document = BucketRequest(42, 18).to_dict() if valid else {}
+    request = make_envelope(
+        kind="aediag.bucket",
+        payload=serializer.encode(document),
+    )
+
+    responses = [response async for response in ae.inspect_bucket(request)]
+
+    assert len(responses) == 1
+    assert responses[0].kind == (
+        "aediag.bucket.accept" if valid else "aediag.bucket.reject"
+    )
+    payload = serializer.decode(responses[0].payload)
+    if valid:
+        assert payload["bucket_id"] == 18
+        assert diagnostics.request == BucketRequest(42, 18)
     else:
         assert payload["code"] == AntiEntropyRejectError.INVALID

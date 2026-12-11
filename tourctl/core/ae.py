@@ -26,6 +26,11 @@ from tourctl.core.peer import peer_service
 from tourctl.core.render import render_json
 from tourlib.exceptions import EnvelopeError, ResponseError
 from tourlib.models.ae import (
+    BucketDetail,
+    BucketListPage,
+    BucketListRequest,
+    BucketReplica,
+    BucketRequest,
     PartitionDetail,
     PartitionRequest,
     PartitionRoots,
@@ -42,6 +47,13 @@ PARTITIONS_ERROR_PROFILE = ErrorProfile(
     invalid_response="Tourillon observer returned invalid partition diagnostics",
 )
 PARTITION_SCAN_TIMEOUT = 60.0
+BUCKETS_ERROR_PROFILE = ErrorProfile(
+    action_failed="AE bucket diagnostics failed",
+    tls_failed="TLS setup or handshake failed during AE bucket diagnostics",
+    refused="Tourillon observer refused the AE diagnostics connection",
+    unreachable="Unable to reach the AE observer",
+    invalid_response="Tourillon observer returned invalid bucket diagnostics",
+)
 
 type ProgressWriter = Callable[[OperationOutput], None]
 
@@ -119,6 +131,79 @@ async def inspect_partition(
         return render_json(_json_detail(detail))
 
     return render_partition(detail)
+
+
+async def inspect_buckets(
+    address: str,
+    request: BucketListRequest,
+    *,
+    as_json: bool,
+    tourconf: str | Path | None,
+    context_name: str | None,
+) -> str:
+    try:
+        async with peer_service("ae", address, tourconf, context_name) as service:
+            assert isinstance(service, AeService)
+            page = await service.buckets(request)
+        _validate_bucket_page(page, request)
+    except RequestRejectedError as exc:
+        raise_user_error(f"AE bucket diagnostics rejected: {exc}")
+    except (
+        asyncio.CancelledError,
+        KeyboardInterrupt,
+    ):
+        raise
+    except (
+        OSError,
+        TimeoutError,
+        ValueError,
+        EnvelopeError,
+        ResponseError,
+        UnknownServiceError,
+    ) as exc:
+        raise_user_error(handle_error(exc, context_name, BUCKETS_ERROR_PROFILE))
+
+    if as_json:
+        return render_json(_json_bucket_page(page))
+
+    return render_buckets(page)
+
+
+async def inspect_bucket(
+    address: str,
+    request: BucketRequest,
+    *,
+    as_json: bool,
+    tourconf: str | Path | None,
+    context_name: str | None,
+) -> str:
+    try:
+        async with peer_service("ae", address, tourconf, context_name) as service:
+            assert isinstance(service, AeService)
+            detail = await service.bucket(request)
+        if (detail.pid, detail.bucket_id) != (request.pid, request.bucket_id):
+            raise ResponseError("bucket detail returned a different bucket")
+    except RequestRejectedError as exc:
+        raise_user_error(f"AE bucket diagnostics rejected: {exc}")
+    except (
+        asyncio.CancelledError,
+        KeyboardInterrupt,
+    ):
+        raise
+    except (
+        OSError,
+        TimeoutError,
+        ValueError,
+        EnvelopeError,
+        ResponseError,
+        UnknownServiceError,
+    ) as exc:
+        raise_user_error(handle_error(exc, context_name, BUCKETS_ERROR_PROFILE))
+
+    if as_json:
+        return render_json(_json_bucket_detail(detail))
+
+    return render_bucket(detail)
 
 
 async def _inspect_pages(
@@ -221,6 +306,19 @@ def _validate_page(
     return page.observer
 
 
+def _validate_bucket_page(page: BucketListPage, request: BucketListRequest) -> None:
+    if page.pid != request.pid:
+        raise ResponseError("bucket page returned a different partition")
+    if len(page.buckets) > request.limit:
+        raise ResponseError("bucket page exceeded the requested limit")
+    if request.cursor is not None and any(
+        entry.bucket_id >= request.cursor for entry in page.buckets
+    ):
+        raise ResponseError("bucket page did not continue below the cursor")
+    if len(page.buckets) == request.limit and page.cursor is None:
+        raise ResponseError("full bucket page did not return a cursor")
+
+
 def parse_range(value: str | None) -> tuple[int | None, int | None]:
     if value is None:
         return None, None
@@ -283,6 +381,71 @@ def render_partition(detail: PartitionDetail) -> str:
     if rows:
         lines.extend(_table(("Replica", "Root", "Vs reference"), rows))
 
+    if detail.incomplete:
+        lines.extend(["", "Replica observations are incomplete."])
+
+    return "\n".join(lines)
+
+
+def render_buckets(page: BucketListPage) -> str:
+    reference = page.replicas[0] if page.replicas else "none"
+    lines = [
+        f"AE buckets · partition: {page.pid} · observer: {page.observer}",
+        f"Reference: {reference}",
+        "",
+    ]
+    rows = []
+
+    for bucket in page.buckets:
+        first = bucket.replicas[0] if bucket.replicas else None
+        label = "—" if first is None else _bucket_label(first)
+        comparisons = " · ".join(
+            f"{replica.node_id}: {_bucket_relation(first, replica)}"
+            for replica in bucket.replicas[1:]
+        )
+        rows.append(
+            (str(bucket.bucket_id), label, comparisons or "no expected replicas")
+        )
+
+    if rows:
+        lines.extend(_table(("ID", "Bucket", "Replica"), rows))
+    else:
+        lines.append("No buckets observed.")
+
+    lines.append("")
+    summary = f"{len(page.buckets)} buckets displayed"
+    if page.cursor is not None:
+        summary += f" · next cursor: {page.cursor}"
+    if page.incomplete:
+        summary += " · incomplete observations"
+    lines.append(summary)
+
+    return "\n".join(lines)
+
+
+def render_bucket(detail: BucketDetail) -> str:
+    reference = detail.replicas[0] if detail.replicas else None
+    reference_name = "none" if reference is None else reference.node_id
+    lines = [
+        f"AE bucket {detail.bucket_id} · partition {detail.pid}",
+        f"Observer:   {detail.observer}",
+        f"Reference:  {reference_name}",
+        f"Result:     {_bucket_result(detail)}",
+        "",
+    ]
+    if not detail.replicas:
+        lines.append("No expected replicas in the observer's placement view.")
+
+    rows = [
+        (
+            replica.node_id,
+            _bucket_label(replica),
+            "reference" if index == 0 else _bucket_relation(reference, replica),
+        )
+        for index, replica in enumerate(detail.replicas)
+    ]
+    if rows:
+        lines.extend(_table(("Replica", "Bucket", "Vs reference"), rows))
     if detail.incomplete:
         lines.extend(["", "Replica observations are incomplete."])
 
@@ -363,6 +526,47 @@ def _root_label(replica: ReplicaRoot) -> str:
     return f"{replica.count:,} · {replica.digest:032x}"
 
 
+def _bucket_label(replica: BucketReplica) -> str:
+    if replica.error is not None:
+        return replica.error
+    if replica.cell is None:
+        return "—"
+    count = int.from_bytes(replica.cell[:8], "big")
+    digest = replica.cell[8:].hex()
+
+    return f"{count:,} · {digest}"
+
+
+def _bucket_relation(reference: BucketReplica | None, replica: BucketReplica) -> str:
+    if replica.error is not None:
+        return replica.error
+    if replica.cell is None:
+        return "absent"
+    if reference is None or reference.error is not None or reference.cell is None:
+        return "present"
+    return "match" if replica.cell == reference.cell else "different"
+
+
+def _bucket_result(detail: BucketDetail) -> str:
+    if not detail.replicas:
+        return "unknown"
+
+    reference = detail.replicas[0]
+    if reference.error is not None:
+        return "incomplete"
+
+    known = [replica for replica in detail.replicas if replica.error is None]
+    if not any(replica.cell is not None for replica in known):
+        return "incomplete" if detail.incomplete else "absent"
+
+    different = any(replica.cell != reference.cell for replica in known[1:])
+    if detail.incomplete:
+        return "different · incomplete" if different else "incomplete"
+    if len(known) == 1:
+        return "not comparable"
+    return "different" if different else "matched"
+
+
 def _json_page(
     page: PartitionsPage, *, budget_exhausted: bool = False
 ) -> dict[str, Any]:
@@ -382,4 +586,22 @@ def _json_detail(detail: PartitionDetail) -> dict[str, Any]:
     for replica in document["partition"]["replicas"]:
         root = replica["root"]
         replica["root"] = None if root is None else root.hex()
+    return document
+
+
+def _json_bucket_page(page: BucketListPage) -> dict[str, Any]:
+    document = page.to_dict()
+    for bucket in document["buckets"]:
+        for replica in bucket["replicas"]:
+            cell = replica["cell"]
+            replica["cell"] = None if cell is None else cell.hex()
+    return document
+
+
+def _json_bucket_detail(detail: BucketDetail) -> dict[str, Any]:
+    document = detail.to_dict()
+    for replica in document["replicas"]:
+        cell = replica["cell"]
+        replica["cell"] = None if cell is None else cell.hex()
+    document["incomplete"] = detail.incomplete
     return document

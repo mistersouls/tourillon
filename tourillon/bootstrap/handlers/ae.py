@@ -26,51 +26,100 @@ from tourillon.core.models.ae import (
 )
 from tourlib.envelope import Envelope
 from tourlib.handle import DictReplier, MalformedError
-from tourlib.models.ae import PartitionRequest, PartitionsRequest
+from tourlib.models.ae import (
+    BucketListRequest,
+    BucketRequest,
+    PartitionRequest,
+    PartitionsRequest,
+)
 
 dispatcher = peer_dispatcher()
 
 
-@dispatcher.on("ae.partitions")
+@dispatcher.on("aediag.partitions")
 async def partitions(request: Envelope) -> AsyncIterator[Envelope]:
     manager = get_manager()
     replier = DictReplier(manager.serializer, request)
 
     try:
         page = await manager.diagnostics.partitions(replier.decode(PartitionsRequest))
-        yield replier.reply("ae.partitions.accept", page)
+        yield replier.reply("aediag.partitions.accept", page)
     except MalformedError as exc:
         yield replier.reply(
-            "ae.partitions.reject",
+            "aediag.partitions.reject",
             AntiEntropyRejectError(AntiEntropyRejectError.INVALID, str(exc)),
         )
     except AntiEntropyRejectError as exc:
-        yield replier.reply("ae.partitions.reject", exc)
+        yield replier.reply("aediag.partitions.reject", exc)
     except ValueError as exc:
         yield replier.reply(
-            "ae.partitions.reject",
+            "aediag.partitions.reject",
             AntiEntropyRejectError(AntiEntropyRejectError.INVALID, str(exc)),
         )
 
 
-@dispatcher.on("ae.partition")
+@dispatcher.on("aediag.partition")
 async def partition(request: Envelope) -> AsyncIterator[Envelope]:
     manager = get_manager()
     replier = DictReplier(manager.serializer, request)
 
     try:
         detail = await manager.diagnostics.partition(replier.decode(PartitionRequest))
-        yield replier.reply("ae.partition.accept", detail)
+        yield replier.reply("aediag.partition.accept", detail)
     except MalformedError as exc:
         yield replier.reply(
-            "ae.partition.reject",
+            "aediag.partition.reject",
             AntiEntropyRejectError(AntiEntropyRejectError.INVALID, str(exc)),
         )
     except AntiEntropyRejectError as exc:
-        yield replier.reply("ae.partition.reject", exc)
+        yield replier.reply("aediag.partition.reject", exc)
     except ValueError as exc:
         yield replier.reply(
-            "ae.partition.reject",
+            "aediag.partition.reject",
+            AntiEntropyRejectError(AntiEntropyRejectError.INVALID, str(exc)),
+        )
+
+
+@dispatcher.on("aediag.buckets")
+async def inspect_buckets(request: Envelope) -> AsyncIterator[Envelope]:
+    manager = get_manager()
+    replier = DictReplier(manager.serializer, request)
+
+    try:
+        page = await manager.diagnostics.buckets(replier.decode(BucketListRequest))
+        yield replier.reply("aediag.buckets.accept", page)
+    except MalformedError as exc:
+        yield replier.reply(
+            "aediag.buckets.reject",
+            AntiEntropyRejectError(AntiEntropyRejectError.INVALID, str(exc)),
+        )
+    except AntiEntropyRejectError as exc:
+        yield replier.reply("aediag.buckets.reject", exc)
+    except ValueError as exc:
+        yield replier.reply(
+            "aediag.buckets.reject",
+            AntiEntropyRejectError(AntiEntropyRejectError.INVALID, str(exc)),
+        )
+
+
+@dispatcher.on("aediag.bucket")
+async def inspect_bucket(request: Envelope) -> AsyncIterator[Envelope]:
+    manager = get_manager()
+    replier = DictReplier(manager.serializer, request)
+
+    try:
+        detail = await manager.diagnostics.bucket(replier.decode(BucketRequest))
+        yield replier.reply("aediag.bucket.accept", detail)
+    except MalformedError as exc:
+        yield replier.reply(
+            "aediag.bucket.reject",
+            AntiEntropyRejectError(AntiEntropyRejectError.INVALID, str(exc)),
+        )
+    except AntiEntropyRejectError as exc:
+        yield replier.reply("aediag.bucket.reject", exc)
+    except ValueError as exc:
+        yield replier.reply(
+            "aediag.bucket.reject",
             AntiEntropyRejectError(AntiEntropyRejectError.INVALID, str(exc)),
         )
 

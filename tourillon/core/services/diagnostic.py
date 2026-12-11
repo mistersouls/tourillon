@@ -20,12 +20,28 @@ from tourillon.core.ae.tracker import ViewTracker
 from tourillon.core.ae.view import ReplicaView
 from tourillon.core.exceptions import AntiEntropyRejectError
 from tourillon.core.gossip.topology import TopologyManager
-from tourillon.core.models.ae import RootsRequest, RootsResponse, Scope
+from tourillon.core.models.ae import (
+    BucketsRequest as PeerBucketsRequest,
+)
+from tourillon.core.models.ae import (
+    BucketsResponse as PeerBucketsResponse,
+)
+from tourillon.core.models.ae import (
+    RootsRequest,
+    RootsResponse,
+    Scope,
+)
 from tourillon.core.peer.caller import Caller
 from tourillon.core.storage.cell import DigestCell
 from tourillon.core.storage.local import LocalStore
 from tourlib.exceptions import ProtocolError, ResponseError
 from tourlib.models.ae import (
+    BucketDetail,
+    BucketEntry,
+    BucketListPage,
+    BucketListRequest,
+    BucketReplica,
+    BucketRequest,
     PartitionDetail,
     PartitionRequest,
     PartitionRoots,
@@ -85,6 +101,170 @@ class AeDiagnostics:
             )
 
         return PartitionDetail(self._node_id, entry)
+
+    async def buckets(self, request: BucketListRequest) -> BucketListPage:
+        view = self._ready_view()
+        self._validate_pid(request.pid, view)
+        replicas = view.replicas[request.pid]
+        semaphore = asyncio.Semaphore(PEER_CONCURRENCY)
+        observations = await asyncio.gather(
+            *(
+                self._observe_bucket_page(
+                    peer, request.pid, request.cursor, request.limit, view, semaphore
+                )
+                for peer in replicas
+            )
+        )
+        cells_by_peer = {peer: cells for peer, cells, _ in observations}
+        errors_by_peer = {peer: error for peer, _, error in observations}
+        bucket_ids = sorted(
+            {bucket_id for cells in cells_by_peer.values() for bucket_id in cells},
+            reverse=True,
+        )
+        selected = bucket_ids[: request.limit]
+        buckets = tuple(
+            BucketEntry(
+                bucket_id,
+                tuple(
+                    BucketReplica(
+                        peer,
+                        cells_by_peer[peer].get(bucket_id),
+                        errors_by_peer[peer],
+                    )
+                    for peer in replicas
+                ),
+            )
+            for bucket_id in selected
+        )
+
+        return BucketListPage(
+            observer=self._node_id,
+            pid=request.pid,
+            replicas=replicas,
+            buckets=buckets,
+            cursor=selected[-1] if len(bucket_ids) >= request.limit else None,
+            incomplete=any(error is not None for error in errors_by_peer.values()),
+        )
+
+    async def bucket(self, request: BucketRequest) -> BucketDetail:
+        view = self._ready_view()
+        self._validate_pid(request.pid, view)
+        semaphore = asyncio.Semaphore(PEER_CONCURRENCY)
+        observations = await asyncio.gather(
+            *(
+                self._observe_bucket(
+                    peer, request.pid, request.bucket_id, view, semaphore
+                )
+                for peer in view.replicas[request.pid]
+            )
+        )
+
+        return BucketDetail(
+            observer=self._node_id,
+            pid=request.pid,
+            bucket_id=request.bucket_id,
+            replicas=tuple(
+                BucketReplica(peer, cell, error) for peer, cell, error in observations
+            ),
+        )
+
+    @staticmethod
+    def _validate_pid(pid: int, view: ReplicaView) -> None:
+        if pid >= len(view.replicas):
+            raise ValueError(f"unknown partition: {pid}")
+
+    async def _observe_bucket_page(
+        self,
+        peer: str,
+        pid: int,
+        cursor: int | None,
+        limit: int,
+        view: ReplicaView,
+        semaphore: asyncio.Semaphore,
+    ) -> tuple[str, Mapping[int, bytes], str | None]:
+        async with semaphore:
+            if peer == self._node_id:
+                cells = await self._local_store.list_buckets(
+                    pid, cursor, limit, reverse=True
+                )
+                return peer, {bucket: cell.to_bytes() for bucket, cell in cells}, None
+
+            request = PeerBucketsRequest(
+                Scope(
+                    (pid,),
+                    view.hash((pid,)),
+                    self._local_store.retention_versions,
+                ),
+                cursor,
+                limit,
+                reverse=True,
+            )
+            try:
+                async with asyncio.timeout(PEER_TIMEOUT):
+                    data = await self._caller.rpc(peer, "ae.buckets", request)
+                response = PeerBucketsResponse.from_dict(data)
+            except TimeoutError:
+                return peer, {}, "timeout"
+            except (
+                OSError,
+                AntiEntropyRejectError,
+                ProtocolError,
+                ResponseError,
+                ValueError,
+            ):
+                return peer, {}, "unknown"
+
+        return peer, dict(response.cells), None
+
+    async def _observe_bucket(
+        self,
+        peer: str,
+        pid: int,
+        bucket_id: int,
+        view: ReplicaView,
+        semaphore: asyncio.Semaphore,
+    ) -> tuple[str, bytes | None, str | None]:
+        async with semaphore:
+            after = None if bucket_id == 0 else bucket_id - 1
+            if peer == self._node_id:
+                cells = await self._local_store.list_buckets(pid, after, 1)
+                cell = (
+                    cells[0][1].to_bytes()
+                    if cells and cells[0][0] == bucket_id
+                    else None
+                )
+                return peer, cell, None
+
+            request = PeerBucketsRequest(
+                Scope(
+                    (pid,),
+                    view.hash((pid,)),
+                    self._local_store.retention_versions,
+                ),
+                after,
+                1,
+            )
+            try:
+                async with asyncio.timeout(PEER_TIMEOUT):
+                    data = await self._caller.rpc(peer, "ae.buckets", request)
+                response = PeerBucketsResponse.from_dict(data)
+            except TimeoutError:
+                return peer, None, "timeout"
+            except (
+                OSError,
+                AntiEntropyRejectError,
+                ProtocolError,
+                ResponseError,
+                ValueError,
+            ):
+                return peer, None, "unknown"
+
+        cell = (
+            response.cells[0][1]
+            if response.cells and response.cells[0][0] == bucket_id
+            else None
+        )
+        return peer, cell, None
 
     def _ready_view(self) -> ReplicaView:
         view = self._tracker.view

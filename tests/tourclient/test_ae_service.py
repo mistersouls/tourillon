@@ -21,6 +21,12 @@ from tourclient.exception import RequestRejectedError
 from tourlib.adapter import MsgPackSerializer
 from tourlib.exceptions import ResponseError
 from tourlib.models.ae import (
+    BucketDetail,
+    BucketEntry,
+    BucketListPage,
+    BucketListRequest,
+    BucketReplica,
+    BucketRequest,
     PartitionDetail,
     PartitionRequest,
     PartitionRoots,
@@ -36,7 +42,7 @@ class _Transport:
     def __init__(self) -> None:
         self.kind = ""
         self.document = {}
-        self.response_kind = "ae.partitions.accept"
+        self.response_kind = "aediag.partitions.accept"
         self.response_document = {
             "observer": "node-1",
             "partitions": [],
@@ -71,7 +77,7 @@ async def test_ae_service_sends_partitions_request_and_decodes_page() -> None:
 
     page = await service.partitions(request)
 
-    assert transport.kind == "ae.partitions"
+    assert transport.kind == "aediag.partitions"
     assert transport.document == request.to_dict()
     assert page == PartitionsPage.from_dict(transport.response_document)
     assert isinstance(
@@ -87,7 +93,7 @@ async def test_ae_service_sends_partitions_request_and_decodes_page() -> None:
 
 async def test_ae_service_maps_rejection_details() -> None:
     transport = _Transport()
-    transport.response_kind = "ae.partitions.reject"
+    transport.response_kind = "aediag.partitions.reject"
     transport.response_document = {"code": "invalid", "message": "unknown node"}
     service = AeService(transport, MsgPackSerializer())
 
@@ -100,11 +106,15 @@ async def test_ae_service_maps_rejection_details() -> None:
 @pytest.mark.parametrize(
     ("kind", "document", "message"),
     [
-        ("ae.partitions.other", {}, "unexpected partition diagnostics response kind"),
         (
-            "ae.partitions.accept",
+            "aediag.partitions.other",
+            {},
+            "unexpected partition diagnostics response kind",
+        ),
+        (
+            "aediag.partitions.accept",
             {"observer": "node-1"},
-            "invalid ae.partitions response",
+            "invalid aediag.partitions response",
         ),
     ],
 )
@@ -122,7 +132,7 @@ async def test_ae_service_rejects_bad_response(
 
 async def test_ae_service_sends_partition_request_and_decodes_detail() -> None:
     transport = _Transport()
-    transport.response_kind = "ae.partition.accept"
+    transport.response_kind = "aediag.partition.accept"
     expected = PartitionDetail(
         "node-1",
         PartitionRoots(42, (ReplicaRoot("node-2", bytes(24)),)),
@@ -133,14 +143,14 @@ async def test_ae_service_sends_partition_request_and_decodes_detail() -> None:
 
     detail = await service.partition(request)
 
-    assert transport.kind == "ae.partition"
+    assert transport.kind == "aediag.partition"
     assert transport.document == request.to_dict()
     assert detail == expected
 
 
 async def test_ae_service_maps_partition_rejection_details() -> None:
     transport = _Transport()
-    transport.response_kind = "ae.partition.reject"
+    transport.response_kind = "aediag.partition.reject"
     transport.response_document = {"code": "invalid", "message": "unknown partition"}
     service = AeService(transport, MsgPackSerializer())
 
@@ -150,14 +160,58 @@ async def test_ae_service_maps_partition_rejection_details() -> None:
     assert exc.value.code == "invalid"
 
 
+async def test_ae_service_requests_bucket_page_and_detail() -> None:
+    transport = _Transport()
+    service = AeService(transport, MsgPackSerializer())
+    cell = bytes(8) + b"\x01" + bytes(15)
+    page = BucketListPage(
+        "node-1",
+        42,
+        ("node-2",),
+        (BucketEntry(18, (BucketReplica("node-2", cell),)),),
+        None,
+        False,
+    )
+    transport.response_kind = "aediag.buckets.accept"
+    transport.response_document = page.to_dict()
+
+    decoded_page = await service.buckets(BucketListRequest(42, limit=1))
+
+    assert transport.kind == "aediag.buckets"
+    assert decoded_page == page
+    assert transport.document == BucketListRequest(42, limit=1).to_dict()
+
+    detail = BucketDetail("node-1", 42, 18, page.buckets[0].replicas)
+    transport.response_kind = "aediag.bucket.accept"
+    transport.response_document = detail.to_dict()
+
+    decoded_detail = await service.bucket(BucketRequest(42, 18))
+
+    assert transport.kind == "aediag.bucket"
+    assert decoded_detail == detail
+    assert transport.document == BucketRequest(42, 18).to_dict()
+
+
+async def test_ae_service_maps_bucket_rejection_details() -> None:
+    transport = _Transport()
+    transport.response_kind = "aediag.bucket.reject"
+    transport.response_document = {"code": "invalid", "message": "unknown bucket"}
+    service = AeService(transport, MsgPackSerializer())
+
+    with pytest.raises(RequestRejectedError, match="unknown bucket") as exc:
+        await service.bucket(BucketRequest(42, 18))
+
+    assert exc.value.code == "invalid"
+
+
 @pytest.mark.parametrize(
     ("kind", "document", "message"),
     [
-        ("ae.partition.other", {}, "unexpected partition detail response kind"),
+        ("aediag.partition.other", {}, "unexpected partition detail response kind"),
         (
-            "ae.partition.accept",
+            "aediag.partition.accept",
             {"observer": "node-1"},
-            "invalid ae.partition response",
+            "invalid aediag.partition response",
         ),
     ],
 )

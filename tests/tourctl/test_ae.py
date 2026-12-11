@@ -26,12 +26,20 @@ from tourclient.exception import RequestRejectedError
 from tourctl.bootstrap.main import main
 from tourctl.bootstrap.terminal import progress_writer
 from tourctl.core.ae import (
+    inspect_bucket,
+    inspect_buckets,
     inspect_partitions,
     render_page,
     render_partition,
 )
 from tourctl.core.node_operation import OperationOutput
 from tourlib.models.ae import (
+    BucketDetail,
+    BucketEntry,
+    BucketListPage,
+    BucketListRequest,
+    BucketReplica,
+    BucketRequest,
     PartitionDetail,
     PartitionRequest,
     PartitionRoots,
@@ -65,6 +73,25 @@ def partition_service(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
         )
     )
     service.partition = AsyncMock(return_value=PartitionDetail("node-1", partition))
+    bucket = BucketReplica("node-2", _ROOT)
+    service.buckets = AsyncMock(
+        return_value=BucketListPage(
+            "node-1",
+            42,
+            ("node-2", "node-3"),
+            (BucketEntry(18, (bucket, BucketReplica("node-3", None))),),
+            18,
+            False,
+        )
+    )
+    service.bucket = AsyncMock(
+        return_value=BucketDetail(
+            "node-1",
+            42,
+            18,
+            (bucket, BucketReplica("node-3", bytes(7) + b"\x02" + bytes(16))),
+        )
+    )
 
     @asynccontextmanager
     async def connect(name: str, address: str, tourconf, context_name):
@@ -433,11 +460,146 @@ def test_partition_json_keeps_full_root_as_hex(
     assert document["partition"]["replicas"][0]["root"] == _ROOT.hex()
 
 
+def test_bucket_commands_list_and_inspect_replica_cells(
+    partition_service: MagicMock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(["ae", "buckets", ADDRESS, "42", "--limit", "1", "--cursor", "20"])
+
+    assert exc.value.code == 0
+    output = capsys.readouterr().out
+    assert "AE buckets · partition: 42 · observer: node-1" in output
+    assert f"1 · {'0' * 32}" in output
+    assert "…" not in output
+    assert "node-3: absent" in output
+    assert "1 buckets displayed · next cursor: 18" in output
+    partition_service.buckets.assert_awaited_once_with(
+        BucketListRequest(pid=42, limit=1, cursor=20)
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        main(["ae", "bucket", ADDRESS, "42", "18"])
+
+    assert exc.value.code == 0
+    output = capsys.readouterr().out
+    assert "AE bucket 18 · partition 42" in output
+    assert "Result:     different" in output
+    assert partition_service.bucket.await_args.args[0] == BucketRequest(42, 18)
+
+
+@pytest.mark.parametrize("command", ["buckets", "bucket"])
+def test_bucket_commands_render_complete_cells_as_json(
+    partition_service: MagicMock,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    args = ["ae", command, ADDRESS, "42"]
+    if command == "bucket":
+        args.append("18")
+    args.append("--json")
+
+    with pytest.raises(SystemExit) as exc:
+        main(args)
+
+    assert exc.value.code == 0
+    document = json.loads(capsys.readouterr().out)
+    replica = (
+        document["buckets"][0]["replicas"][0]
+        if command == "buckets"
+        else document["replicas"][0]
+    )
+    assert replica["cell"] == _ROOT.hex()
+
+
+def test_bucket_diagnostics_reject_mismatched_response(
+    partition_service: MagicMock,
+) -> None:
+    partition_service.buckets.return_value = BucketListPage(
+        "node-1", 43, (), (), None, False
+    )
+
+    with pytest.raises(SystemExit, match="invalid bucket diagnostics"):
+        asyncio.run(
+            inspect_buckets(
+                ADDRESS,
+                BucketListRequest(42),
+                as_json=False,
+                tourconf=None,
+                context_name=None,
+            )
+        )
+
+    partition_service.bucket.return_value = BucketDetail("node-1", 42, 19, ())
+    with pytest.raises(SystemExit, match="invalid bucket diagnostics"):
+        asyncio.run(
+            inspect_bucket(
+                ADDRESS,
+                BucketRequest(42, 18),
+                as_json=False,
+                tourconf=None,
+                context_name=None,
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    ("service_method", "args"),
+    [
+        ("buckets", ["ae", "buckets", ADDRESS, "42"]),
+        ("bucket", ["ae", "bucket", ADDRESS, "42", "18"]),
+    ],
+)
+def test_bucket_commands_report_connectivity_failures(
+    partition_service: MagicMock,
+    service_method: str,
+    args: list[str],
+) -> None:
+    getattr(partition_service, service_method).side_effect = ConnectionRefusedError(
+        "refused"
+    )
+
+    with pytest.raises(
+        SystemExit, match="observer refused the AE diagnostics connection"
+    ):
+        main(args)
+
+
+@pytest.mark.parametrize(
+    ("service_method", "kind", "args"),
+    [
+        (
+            "buckets",
+            "aediag.buckets",
+            ["ae", "buckets", ADDRESS, "42"],
+        ),
+        (
+            "bucket",
+            "aediag.bucket",
+            ["ae", "bucket", ADDRESS, "42", "18"],
+        ),
+    ],
+)
+def test_bucket_commands_report_observer_rejections(
+    partition_service: MagicMock,
+    service_method: str,
+    kind: str,
+    args: list[str],
+) -> None:
+    getattr(partition_service, service_method).side_effect = RequestRejectedError(
+        kind, {"message": "invalid bucket request"}
+    )
+
+    with pytest.raises(
+        SystemExit, match="AE bucket diagnostics rejected: invalid bucket request"
+    ):
+        main(args)
+
+
 def test_partitions_rejection_is_actionable(
     partition_service: MagicMock,
 ) -> None:
     partition_service.partitions.side_effect = RequestRejectedError(
-        "ae.partitions", {"message": "unknown node"}
+        "aediag.partitions", {"message": "unknown node"}
     )
 
     with pytest.raises(

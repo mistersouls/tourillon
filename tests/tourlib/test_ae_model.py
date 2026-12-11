@@ -16,7 +16,14 @@ import pytest
 
 from tourlib.exceptions import ValidationError
 from tourlib.models.ae import (
+    MAX_BUCKET_PAGE,
     MAX_PARTITION_PAGE,
+    BucketDetail,
+    BucketEntry,
+    BucketListPage,
+    BucketListRequest,
+    BucketReplica,
+    BucketRequest,
     PartitionDetail,
     PartitionRequest,
     PartitionRoots,
@@ -85,6 +92,84 @@ def test_partition_detail_derives_incomplete_from_replica_errors() -> None:
     )
 
     assert detail.incomplete
+
+
+def test_bucket_models_round_trip_and_derive_incomplete() -> None:
+    cell = bytes(8) + b"\x01" + bytes(15)
+    page = BucketListPage(
+        "observer",
+        42,
+        ("node-2", "node-3"),
+        (
+            BucketEntry(
+                18,
+                (
+                    BucketReplica("node-2", cell),
+                    BucketReplica("node-3", None, "timeout"),
+                ),
+            ),
+        ),
+        18,
+        True,
+    )
+    detail = BucketDetail("observer", 42, 18, page.buckets[0].replicas)
+
+    assert BucketListPage.from_dict(page.to_dict()) == page
+    assert BucketDetail.from_dict(detail.to_dict()) == detail
+    assert detail.incomplete
+    assert BucketListRequest.from_dict(
+        BucketListRequest(42, limit=3, cursor=18).to_dict()
+    ) == BucketListRequest(42, limit=3, cursor=18)
+    assert BucketRequest.from_dict(BucketRequest(42, 18).to_dict()) == BucketRequest(
+        42, 18
+    )
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"limit": 0},
+        {"limit": MAX_BUCKET_PAGE + 1},
+        {"cursor": True},
+        {"pid": True},
+        {"pid": -1},
+    ],
+)
+def test_bucket_list_request_rejects_invalid_values(values: dict[str, object]) -> None:
+    with pytest.raises((TypeError, ValueError, ValidationError)):
+        BucketListRequest(**values)
+
+
+@pytest.mark.parametrize(
+    ("cell", "error"),
+    [
+        (bytes(23), None),
+        (bytes(24), "timeout"),
+    ],
+)
+def test_bucket_replica_rejects_ambiguous_observation(
+    cell: bytes, error: str | None
+) -> None:
+    with pytest.raises(ValueError):
+        BucketReplica("node-2", cell, error)
+
+
+def test_bucket_detail_rejects_duplicate_replicas() -> None:
+    replicas = (BucketReplica("node-2", None), BucketReplica("node-2", None))
+
+    with pytest.raises(ValueError, match="unique"):
+        BucketDetail("observer", 42, 18, replicas)
+
+
+def test_bucket_list_page_rejects_non_descending_ids() -> None:
+    replicas = ("node-2",)
+    buckets = (
+        BucketEntry(17, (BucketReplica("node-2", None),)),
+        BucketEntry(18, (BucketReplica("node-2", None),)),
+    )
+
+    with pytest.raises(ValueError, match="descending"):
+        BucketListPage("observer", 42, replicas, buckets, None, False)
 
 
 @pytest.mark.parametrize(

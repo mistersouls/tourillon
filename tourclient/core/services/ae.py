@@ -20,6 +20,10 @@ from tourlib import Serializer
 from tourlib.envelope import Envelope
 from tourlib.exceptions import ResponseError
 from tourlib.models.ae import (
+    BucketDetail,
+    BucketListPage,
+    BucketListRequest,
+    BucketRequest,
     PartitionDetail,
     PartitionRequest,
     PartitionsPage,
@@ -36,29 +40,55 @@ class AeService:
 
     async def partitions(self, request: PartitionsRequest) -> PartitionsPage:
         response = await self._transport.request(
-            kind="ae.partitions",
+            kind="aediag.partitions",
             document=request.to_dict(),
         )
 
-        self._check_response(response, "ae.partitions", "partition diagnostics")
+        self._check_response(response, "aediag.partitions", "partition diagnostics")
 
         try:
             return PartitionsPage.from_dict(self._serializer.decode(response.payload))
         except (TypeError, ValueError) as exc:
-            raise ResponseError(f"invalid ae.partitions response: {exc}") from exc
+            raise ResponseError(f"invalid aediag.partitions response: {exc}") from exc
 
     async def partition(self, request: PartitionRequest) -> PartitionDetail:
         response = await self._transport.request(
-            kind="ae.partition",
+            kind="aediag.partition",
             document=request.to_dict(),
         )
 
-        self._check_response(response, "ae.partition", "partition detail")
+        self._check_response(response, "aediag.partition", "partition detail")
 
         try:
             return PartitionDetail.from_dict(self._serializer.decode(response.payload))
         except (TypeError, ValueError) as exc:
-            raise ResponseError(f"invalid ae.partition response: {exc}") from exc
+            raise ResponseError(f"invalid aediag.partition response: {exc}") from exc
+
+    async def buckets(self, request: BucketListRequest) -> BucketListPage:
+        response = await self._transport.request(
+            kind="aediag.buckets",
+            document=request.to_dict(),
+        )
+
+        self._check_response(response, "aediag.buckets", "bucket diagnostics")
+
+        try:
+            return BucketListPage.from_dict(self._serializer.decode(response.payload))
+        except (TypeError, ValueError) as exc:
+            raise ResponseError(f"invalid aediag.buckets response: {exc}") from exc
+
+    async def bucket(self, request: BucketRequest) -> BucketDetail:
+        response = await self._transport.request(
+            kind="aediag.bucket",
+            document=request.to_dict(),
+        )
+
+        self._check_response(response, "aediag.bucket", "bucket detail")
+
+        try:
+            return BucketDetail.from_dict(self._serializer.decode(response.payload))
+        except (TypeError, ValueError) as exc:
+            raise ResponseError(f"invalid aediag.bucket response: {exc}") from exc
 
     def _check_response(self, response: Envelope, kind: str, description: str) -> None:
         if response.kind == f"{kind}.reject":

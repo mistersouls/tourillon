@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Wire models for the read-only ``aediag.*`` operator requests and responses."""
+
 from dataclasses import dataclass
 from typing import Any, Self
 
@@ -26,6 +28,8 @@ ROOT_COUNT_BYTES = 8
 ROOT_DIGEST_BYTES = 16
 ROOT_CELL_BYTES = ROOT_COUNT_BYTES + ROOT_DIGEST_BYTES
 MAX_PARTITION_PAGE = 128
+MAX_BUCKET_PAGE = 128
+MAX_BUCKET_ID = (1 << 64) - 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,3 +237,212 @@ class PartitionsPage:
             incomplete=document["incomplete"],
             partition_count=document["partition_count"],
         )
+
+
+@dataclass(frozen=True, slots=True)
+class BucketListRequest:
+    pid: int
+    limit: int = 20
+    cursor: int | None = None
+
+    def __post_init__(self) -> None:
+        validate_uint(self.pid, "pid")
+        if not 1 <= validate_uint(self.limit, "limit", 1) <= MAX_BUCKET_PAGE:
+            raise ValueError(f"limit must be <= {MAX_BUCKET_PAGE}")
+        if self.cursor is not None:
+            _validate_bucket_id(self.cursor, "cursor")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"pid": self.pid, "limit": self.limit, "cursor": self.cursor}
+
+    @classmethod
+    def from_dict(cls, data: object) -> Self:
+        return cls(**model_fields(data, cls))
+
+
+@dataclass(frozen=True, slots=True)
+class BucketRequest:
+    pid: int
+    bucket_id: int
+
+    def __post_init__(self) -> None:
+        validate_uint(self.pid, "pid")
+        _validate_bucket_id(self.bucket_id, "bucket_id")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"pid": self.pid, "bucket_id": self.bucket_id}
+
+    @classmethod
+    def from_dict(cls, data: object) -> Self:
+        return cls(**model_fields(data, cls))
+
+
+@dataclass(frozen=True, slots=True)
+class BucketReplica:
+    node_id: str
+    cell: bytes | None
+    error: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_text(self.node_id, "node_id")
+        if self.cell is not None and (
+            not isinstance(self.cell, bytes) or len(self.cell) != ROOT_CELL_BYTES
+        ):
+            raise ValueError(f"cell must be {ROOT_CELL_BYTES} bytes or null")
+        if self.error not in (None, "timeout", "unknown"):
+            raise ValueError("error must be timeout, unknown, or null")
+        if self.cell is not None and self.error is not None:
+            raise ValueError("cell and error cannot both be present")
+
+    @property
+    def present(self) -> bool:
+        return self.cell is not None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"node_id": self.node_id, "cell": self.cell, "error": self.error}
+
+    @classmethod
+    def from_dict(cls, data: object) -> Self:
+        return cls(**model_fields(data, cls))
+
+
+@dataclass(frozen=True, slots=True)
+class BucketEntry:
+    bucket_id: int
+    replicas: tuple[BucketReplica, ...]
+
+    def __post_init__(self) -> None:
+        _validate_bucket_id(self.bucket_id, "bucket_id")
+        _validate_bucket_replicas(self.replicas)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "bucket_id": self.bucket_id,
+            "replicas": [replica.to_dict() for replica in self.replicas],
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> Self:
+        document = model_fields(data, cls)
+        replicas = document["replicas"]
+        if not isinstance(replicas, list):
+            raise ValueError("replicas must be a list")
+        return cls(
+            bucket_id=document["bucket_id"],
+            replicas=tuple(BucketReplica.from_dict(item) for item in replicas),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class BucketListPage:
+    observer: str
+    pid: int
+    replicas: tuple[str, ...]
+    buckets: tuple[BucketEntry, ...]
+    cursor: int | None
+    incomplete: bool
+
+    def __post_init__(self) -> None:
+        validate_text(self.observer, "observer")
+        validate_uint(self.pid, "pid")
+        _validate_node_ids(self.replicas)
+        if any(not isinstance(bucket, BucketEntry) for bucket in self.buckets):
+            raise ValueError("buckets must contain BucketEntry values")
+        if any(
+            tuple(replica.node_id for replica in bucket.replicas) != self.replicas
+            for bucket in self.buckets
+        ):
+            raise ValueError("bucket replicas must match the page replica order")
+        ids = tuple(bucket.bucket_id for bucket in self.buckets)
+        if ids != tuple(sorted(set(ids), reverse=True)):
+            raise ValueError("buckets must have unique IDs in descending order")
+        if self.cursor is not None:
+            _validate_bucket_id(self.cursor, "cursor")
+            if not ids or self.cursor != ids[-1]:
+                raise ValueError("cursor must match the last bucket ID")
+        validate_bool(self.incomplete, "incomplete")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "observer": self.observer,
+            "pid": self.pid,
+            "replicas": list(self.replicas),
+            "buckets": [bucket.to_dict() for bucket in self.buckets],
+            "cursor": self.cursor,
+            "incomplete": self.incomplete,
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> Self:
+        document = model_fields(data, cls)
+        replicas = document["replicas"]
+        buckets = document["buckets"]
+        if not isinstance(replicas, list) or not isinstance(buckets, list):
+            raise ValueError("replicas and buckets must be lists")
+        return cls(
+            observer=document["observer"],
+            pid=document["pid"],
+            replicas=tuple(replicas),
+            buckets=tuple(BucketEntry.from_dict(item) for item in buckets),
+            cursor=document["cursor"],
+            incomplete=document["incomplete"],
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class BucketDetail:
+    observer: str
+    pid: int
+    bucket_id: int
+    replicas: tuple[BucketReplica, ...]
+
+    def __post_init__(self) -> None:
+        validate_text(self.observer, "observer")
+        validate_uint(self.pid, "pid")
+        _validate_bucket_id(self.bucket_id, "bucket_id")
+        _validate_bucket_replicas(self.replicas)
+
+    @property
+    def incomplete(self) -> bool:
+        return any(replica.error is not None for replica in self.replicas)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "observer": self.observer,
+            "pid": self.pid,
+            "bucket_id": self.bucket_id,
+            "replicas": [replica.to_dict() for replica in self.replicas],
+        }
+
+    @classmethod
+    def from_dict(cls, data: object) -> Self:
+        document = model_fields(data, cls)
+        replicas = document["replicas"]
+        if not isinstance(replicas, list):
+            raise ValueError("replicas must be a list")
+        return cls(
+            observer=document["observer"],
+            pid=document["pid"],
+            bucket_id=document["bucket_id"],
+            replicas=tuple(BucketReplica.from_dict(item) for item in replicas),
+        )
+
+
+def _validate_bucket_id(value: object, name: str) -> int:
+    bucket_id = validate_uint(value, name)
+    if bucket_id > MAX_BUCKET_ID:
+        raise ValueError(f"{name} must be <= {MAX_BUCKET_ID}")
+    return bucket_id
+
+
+def _validate_node_ids(node_ids: tuple[str, ...]) -> None:
+    if any(not isinstance(node_id, str) or not node_id for node_id in node_ids):
+        raise ValueError("replicas must contain non-empty node IDs")
+    if len(set(node_ids)) != len(node_ids):
+        raise ValueError("replica node IDs must be unique")
+
+
+def _validate_bucket_replicas(replicas: tuple[BucketReplica, ...]) -> None:
+    if any(not isinstance(replica, BucketReplica) for replica in replicas):
+        raise ValueError("replicas must contain BucketReplica values")
+    _validate_node_ids(tuple(replica.node_id for replica in replicas))

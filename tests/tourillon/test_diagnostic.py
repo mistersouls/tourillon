@@ -16,10 +16,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from tourillon.core.models.ae import RootsResponse
+from tourillon.core.models.ae import BucketsResponse, RootsResponse
 from tourillon.core.services.diagnostic import AeDiagnostics
 from tourillon.core.storage.cell import DigestCell
-from tourlib.models.ae import PartitionRequest, PartitionsRequest
+from tourlib.models.ae import (
+    BucketListRequest,
+    BucketRequest,
+    PartitionRequest,
+    PartitionsRequest,
+)
 
 pytestmark = pytest.mark.tourillon
 
@@ -35,34 +40,75 @@ class _View:
 class _Store:
     retention_versions = 2
 
+    def __init__(self, buckets: dict[int, DigestCell] | None = None) -> None:
+        self.buckets = buckets or {}
+
     async def roots(self, pids: list[int]) -> dict[int, DigestCell]:
         return {pid: DigestCell() for pid in pids}
+
+    async def list_buckets(
+        self,
+        _pid: int,
+        after: int | None = None,
+        limit: int = 64,
+        *,
+        reverse: bool = False,
+    ) -> list[tuple[int, DigestCell]]:
+        buckets = sorted(self.buckets.items(), reverse=reverse)
+        if after is not None:
+            buckets = [
+                (bucket_id, cell)
+                for bucket_id, cell in buckets
+                if (bucket_id < after if reverse else bucket_id > after)
+            ]
+        return buckets[:limit]
 
 
 class _Caller:
     def __init__(
         self,
         roots: dict[str, dict[int, bytes]] | None = None,
+        buckets: dict[str, dict[int, bytes]] | None = None,
         failures: dict[str, Exception] | None = None,
     ) -> None:
         self.roots = roots or {}
+        self.buckets = buckets or {}
         self.failures = failures or {}
         self.calls: list[tuple[str, tuple[int, ...]]] = []
+        self.bucket_calls = []
 
     async def rpc(self, peer, kind, request):
-        assert kind == "ae.roots"
-        pids = request.scope.pids
-        self.calls.append((peer, pids))
-
         if peer in self.failures:
             raise self.failures[peer]
 
-        diffs = [
-            [pid, self.roots[peer][pid]]
-            for pid in pids
-            if pid in self.roots.get(peer, {})
-        ]
-        return RootsResponse(tuple((pid, cell) for pid, cell in diffs)).to_dict()
+        if kind == "ae.roots":
+            pids = request.scope.pids
+            self.calls.append((peer, pids))
+            diffs = [
+                [pid, self.roots[peer][pid]]
+                for pid in pids
+                if pid in self.roots.get(peer, {})
+            ]
+            return RootsResponse(tuple((pid, cell) for pid, cell in diffs)).to_dict()
+
+        assert kind == "ae.buckets"
+        self.bucket_calls.append((peer, request))
+        cells = sorted(self.buckets.get(peer, {}).items(), reverse=request.reverse)
+        if request.after is not None:
+            cells = [
+                (bucket_id, cell)
+                for bucket_id, cell in cells
+                if (
+                    bucket_id < request.after
+                    if request.reverse
+                    else bucket_id > request.after
+                )
+            ]
+        selected = cells[: request.limit]
+        return BucketsResponse(
+            tuple(selected),
+            selected[-1][0] if len(selected) == request.limit else None,
+        ).to_dict()
 
 
 class _Topology:
@@ -83,12 +129,13 @@ def _service(
     *,
     total: int = 64,
     nodes: set[str] | None = None,
+    local_buckets: dict[int, DigestCell] | None = None,
 ) -> AeDiagnostics:
     return AeDiagnostics(
         "observer",
         SimpleNamespace(view=_View(total, replicas)),
         _Topology(nodes or {"node-2", "node-3", "observer"}),
-        _Store(),
+        _Store(local_buckets),
         caller,
     )
 
@@ -221,3 +268,58 @@ async def test_partition_rejects_unknown_partition() -> None:
 
     with pytest.raises(ValueError, match="unknown partition: 8"):
         await service.partition(PartitionRequest(8))
+
+
+async def test_bucket_pages_merge_replicas_in_descending_order_and_resume() -> None:
+    local = DigestCell(1, 1)
+    remote = DigestCell(2, 2)
+    caller = _Caller(
+        buckets={
+            "node-2": {19: remote.to_bytes(), 18: local.to_bytes()},
+        }
+    )
+    service = _service(
+        {42: ("observer", "node-2")},
+        caller,
+        local_buckets={20: local, 18: local},
+    )
+
+    first = await service.buckets(BucketListRequest(pid=42, limit=2))
+    second = await service.buckets(BucketListRequest(pid=42, limit=2, cursor=19))
+
+    assert [entry.bucket_id for entry in first.buckets] == [20, 19]
+    assert first.cursor == 19
+    assert [entry.bucket_id for entry in second.buckets] == [18]
+    assert second.cursor is None
+    assert all(request.reverse for _, request in caller.bucket_calls)
+
+
+async def test_bucket_detail_distinguishes_divergence_absence_and_timeout() -> None:
+    local = DigestCell(1, 1)
+    remote = DigestCell(2, 1)
+    caller = _Caller(
+        buckets={"node-2": {18: remote.to_bytes()}},
+        failures={"node-3": TimeoutError()},
+    )
+    service = _service(
+        {42: ("observer", "node-2", "node-3")},
+        caller,
+        local_buckets={18: local},
+    )
+
+    detail = await service.bucket(BucketRequest(pid=42, bucket_id=18))
+
+    assert [replica.cell for replica in detail.replicas[:2]] == [
+        local.to_bytes(),
+        remote.to_bytes(),
+    ]
+    assert detail.replicas[2].cell is None
+    assert detail.replicas[2].error == "timeout"
+    assert detail.incomplete
+
+
+async def test_bucket_diagnostics_reject_unknown_partition() -> None:
+    service = _service({}, _Caller(), total=8)
+
+    with pytest.raises(ValueError, match="unknown partition: 8"):
+        await service.buckets(BucketListRequest(pid=8))

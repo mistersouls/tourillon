@@ -186,7 +186,7 @@ Rules:
 Current endpoint matrix: `probe` → client+peer, `kv` → client+peer, `node` → peer, `status` → peer.
 Purely internal kinds (`gossip.*`, `replication.*`, and AE synchronization
 operations) intentionally have **no** client service. Operator-facing AE
-diagnostics (`ae.partitions` and `ae.partition`) use the peer-only `ae` service.
+diagnostics (`aediag.*`) use the peer-only `ae` service.
 
 ### Storage
 

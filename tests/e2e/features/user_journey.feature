@@ -38,6 +38,12 @@ Feature: Operate a real Tourillon database through its command-line tools
     Then the partition list includes empty partition zero
     And the partition detail reports its single replica as not comparable
 
+  Scenario: Inspect bucket cells through the operator commands
+    Given an authorized single-node database
+    When I list and inspect an empty bucket through the observer
+    Then the bucket list reports no observed buckets
+    And the bucket detail reports its single replica as absent
+
   Scenario: Drain a node after joining a cluster
     Given two ready nodes configured for immediate handoff
     And a value written through the node to drain

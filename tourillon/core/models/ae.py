@@ -24,6 +24,7 @@ from tourlib.validation import (
     optional_uint,
     require_array,
     require_uint,
+    validate_bool,
     validate_bytes,
     validate_uint,
 )
@@ -111,16 +112,27 @@ class BucketsRequest:
     scope: Scope
     after: int | None
     limit: int
+    reverse: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {"scope": self.scope.to_dict(), "after": self.after, "limit": self.limit}
+        return {
+            "scope": self.scope.to_dict(),
+            "after": self.after,
+            "limit": self.limit,
+            "reverse": self.reverse,
+        }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "BucketsRequest":
         scope = Scope.from_dict(data["scope"])
         _ = scope.pid
 
-        return cls(scope=scope, after=optional_uint(data, "after"), limit=_limit(data))
+        return cls(
+            scope=scope,
+            after=optional_uint(data, "after"),
+            limit=_limit(data),
+            reverse=validate_bool(data.get("reverse"), "reverse"),
+        )
 
 
 @dataclass(frozen=True, slots=True)
