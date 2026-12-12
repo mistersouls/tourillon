@@ -16,8 +16,40 @@ from cyclopts import App
 
 from tourctl.bootstrap.usecases.common import GlobalOptions
 from tourctl.core.membership import list_vnodes
+from tourctl.core.membership_diff import membership_diff
 
 membership_app = App(name="membership", help="Inspect the observer's membership view.")
+
+
+@membership_app.command(name="diff")
+async def diff(
+    address1: str,
+    address2: str,
+    *,
+    limit: int = 20,
+    cursor: str | None = None,
+    json: bool = False,
+    opts: GlobalOptions | None = None,
+) -> str:
+    """Compare two observers' propagated membership fields, without synchronizing.
+
+    :param address1: First observer's peer address (host:port).
+    :param address2: Second observer's peer address (host:port).
+    :param limit: Maximum number of differences to display (1–128).
+    :param cursor: Resume the previous page for the same two addresses, in order.
+    :param json: Print the structured page instead of text.
+    :param opts: Client configuration and context.
+    """
+    opts = opts or GlobalOptions()
+    return await membership_diff(
+        address1,
+        address2,
+        limit,
+        cursor,
+        as_json=json,
+        tourconf=opts.tourconf,
+        context_name=opts.context,
+    )
 
 
 @membership_app.command(name="vnodes")

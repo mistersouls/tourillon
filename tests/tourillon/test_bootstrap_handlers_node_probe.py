@@ -22,6 +22,7 @@ from tourillon.core.exceptions import DrainError, JoinError
 from tourlib.adapter import MsgPackSerializer
 from tourlib.envelope import Envelope, build_envelope
 from tourlib.models.members import NodeListPage, NodeListRequest
+from tourlib.models.membership_view import ViewPage, ViewRequest
 from tourlib.models.status import StatusRequest
 from tourlib.models.vnodes import VNodesPage, VNodesRequest
 
@@ -44,11 +45,38 @@ class _ManagerStub:
         assert request == VNodesRequest(limit=2, cursor=1)
         return VNodesPage(self.node_id, (), None)
 
+    async def membership_view(self, request: ViewRequest) -> ViewPage:
+        assert request == ViewRequest("a", 2)
+        return ViewPage(self.node_id, (), None)
+
     async def join(self, seeds: list[str]) -> None:
         self.join_calls.append(seeds)
 
     async def drain(self) -> None:
         self.drain_calls += 1
+
+
+@pytest.mark.tourillon
+@pytest.mark.parametrize(("start", "outcome"), [("a", "accept"), ("", "reject")])
+async def test_membership_view_handler(
+    monkeypatch: pytest.MonkeyPatch, start: str, outcome: str
+) -> None:
+    manager = _ManagerStub()
+    monkeypatch.setattr(membership_handler, "get_manager", lambda: manager)
+    request = build_envelope(
+        kind="membership.view",
+        payload=manager.serializer.encode({"start": start, "limit": 2}),
+        schema_id=manager.serializer.schema_id,
+    )
+    (response,) = [item async for item in membership_handler.member_view(request)]
+
+    assert response.kind == f"membership.view.{outcome}"
+    assert response.correlation_id == request.correlation_id
+    payload = manager.serializer.decode(response.payload)
+    if outcome == "accept":
+        assert payload == {"observer": "node-local", "members": [], "next_id": None}
+    else:
+        assert "malformed membership.view payload" in payload["message"]
 
 
 @pytest.mark.tourillon

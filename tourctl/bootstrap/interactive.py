@@ -43,7 +43,7 @@ from tourctl.core.peer import peer_session
 _PEER_COMMANDS = {
     "node": ("join", "drain", "status", "list"),
     "ae": ("partitions", "partition"),
-    "membership": ("vnodes",),
+    "membership": ("vnodes", "diff"),
 }
 _INTERACTIVE_COMMANDS = ("put", "get", "delete", "repair", *_PEER_COMMANDS)
 _COMMANDS_WITH_ARGUMENTS = (*(f"/{name}" for name in _INTERACTIVE_COMMANDS), "/help")
@@ -317,4 +317,4 @@ async def _run_command(
         output.error(str(exc))
     except SystemExit as exc:
         if exc.code not in (None, 0):
-            output.error(str(exc))
+            output.error(exc.code if isinstance(exc.code, str) else str(exc))

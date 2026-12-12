@@ -16,6 +16,7 @@
 
 import asyncio
 import hashlib
+from bisect import bisect_left, insort
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -69,6 +70,7 @@ class TopologyManager:
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
         self._registry = MemberRegistry()
+        self._member_ids: list[str] = []
         self._ring = Ring.empty()
         self._ring_changed = asyncio.Condition()
 
@@ -87,6 +89,23 @@ class TopologyManager:
         """Retain the immutable ring without copying the membership registry."""
         async with self._lock:
             return self._ring
+
+    async def member_window(
+        self, start: str | None, limit: int
+    ) -> tuple[tuple[Member, ...], str | None]:
+        """Read a bounded slice and its first omitted ID from the same local view."""
+        async with self._lock:
+            offset = bisect_left(self._member_ids, start) if start is not None else 0
+            stop = offset + limit
+            members = []
+
+            for node_id in self._member_ids[offset:stop]:
+                member = self._registry.get(node_id)
+                assert member is not None
+                members.append(member)
+
+            next_id = self._member_ids[stop] if stop < len(self._member_ids) else None
+            return tuple(members), next_id
 
     async def snapshot(self) -> Topology:
         """Return an immutable Topology snapshot acquired under the lock."""
@@ -175,6 +194,9 @@ class TopologyManager:
                 current_epoch,
             )
             return False
+        if old is None:
+            insort(self._member_ids, member.node_id)
+
         self._fingerprint = None  # invalidate cache on any accepted mutation
         self._update_ring(old, member)
         return True

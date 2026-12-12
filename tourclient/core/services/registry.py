@@ -47,6 +47,7 @@ class ServiceRegistration:
 
 SERVICE_REGISTRY: dict[str, ServiceRegistration] = {
     "membership": ServiceRegistration(
+        # Both ring inspection and membership comparison expose local views on peers.
         name="membership",
         supported_endpoints=frozenset(["peer"]),
         factory=MembershipService,

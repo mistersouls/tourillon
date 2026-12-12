@@ -15,6 +15,7 @@
 import asyncio
 import base64
 import hashlib
+import json
 import re
 import shutil
 import socket
@@ -322,6 +323,54 @@ def page_members(journey: Journey) -> None:
             )
             assert (member["probe"] is None) == (node == observer)
             assert member["epoch"] >= 0
+
+
+@then("comparing the two peer addresses reports matching membership")
+def compare_membership(journey: Journey) -> None:
+    a, b = journey.nodes["A"], journey.nodes["B"]
+    report = journey.ctl(a, "membership", "diff", b.peer, a.peer, "--json")
+
+    assert report["addresses"] == [b.peer, a.peer]
+    assert report["observers"] == [b.name, a.name]
+    assert report["status"] == "match"
+    assert report["differences"] == [] and report["cursor"] is None
+
+
+@when("I start a second node without joining the first")
+def start_independent_observer(journey: Journey) -> None:
+    b = journey.configure("B")
+    journey.start(b)
+    wait_for(lambda: journey.ready(b), "independent node B ready", timeout=30)
+
+
+@then("comparing their peer addresses pages through their distinct members")
+def distinct_memberships(journey: Journey) -> None:
+    a, b = journey.nodes["A"], journey.nodes["B"]
+    args = ("membership", "diff", a.peer, b.peer, "--limit", "1", "--json")
+    first = journey.ctl(a, *args)
+    last = journey.ctl(a, *args, "--cursor", first["cursor"])
+
+    assert last["cursor"] is None
+    for page, node, left, right in (
+        (first, a, "present", "absent"),
+        (last, b, "absent", "present"),
+    ):
+        assert page["status"] == "different"
+        assert page["differences"] == [
+            {"node_id": node.name, "field": "member", "left": left, "right": right}
+        ]
+
+
+@then("comparison with a stopped observer reports an incomplete result")
+def unavailable_membership(journey: Journey) -> None:
+    a, b = journey.nodes["A"], journey.nodes["B"]
+    journey.stop(b)
+    result = journey.ctl_result(a, "membership", "diff", a.peer, b.peer, "--json")
+
+    assert result.returncode != 0
+    report = json.loads(result.stderr)
+    assert report["status"] == "incomplete" and report["address"] == b.peer
+    assert report["differences"] == []
 
 
 def partition_id(key: str, shift: int) -> int:

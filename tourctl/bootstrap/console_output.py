@@ -80,6 +80,10 @@ class ConsoleOutput:
         self._block(FormattedText(heading_parts(text, style)))
 
     def error(self, text: str) -> None:
+        if isinstance(text, JsonDocument):
+            self.result(text)
+            return
+
         self.message(
             text, style=_WARNING if text.startswith("Result unknown:") else _ERROR
         )

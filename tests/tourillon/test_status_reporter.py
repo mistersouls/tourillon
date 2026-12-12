@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 from unittest.mock import Mock
 
@@ -27,6 +28,7 @@ from tourillon.core.probe.detector import PeerFailureDetector, PeerStatus
 from tourillon.core.services.status import NodeStatusReporter, _intervals
 from tourillon.core.spaces.hashspace import HashSpace
 from tourlib.models.members import MemberEntry, NodeListRequest
+from tourlib.models.membership_view import ViewRequest
 from tourlib.models.status import Failure, ReplicaStatus, RingStatus
 from tourlib.models.vnodes import VNodeEntry, VNodesPage, VNodesRequest
 
@@ -139,6 +141,38 @@ async def test_member_pages_use_registry_order_by_id_and_only_observe_returned_p
 
     empty = await reporter.list_members(NodeListRequest(2, "node-z"))
     assert empty.members == () and empty.cursor is None
+
+
+async def test_membership_view_reads_propagated_fields_and_normalizes_tokens(
+    topologymgr: TopologyManager,
+) -> None:
+    lookup = Mock()
+    reporter = _reporter("observer", topologymgr, failure_detector=lookup)
+    member = _member("idle", ("0x0001", "0Xff"), MemberPhase.IDLE)
+    await topologymgr.apply_member(member)
+
+    first = await reporter.membership_view(ViewRequest(None, 1))
+    (idle,) = first.members
+    assert (first.observer, idle.node_id, idle.address, idle.phase, idle.epoch) == (
+        "observer",
+        "idle",
+        "idle:9000",
+        "IDLE",
+        3,
+    )
+    assert first.next_id == "node-a"
+    rest = await reporter.membership_view(ViewRequest(first.next_id, 3))
+    assert [m.node_id for m in rest.members] == ["node-a", "node-b", "node-c"]
+    assert rest.next_id is None
+
+    await topologymgr.apply_member(replace(member, tokens=("FF", "1"), epoch=4))
+    again = await reporter.membership_view(ViewRequest("idle", 1))
+    assert again.members[0].token_digest == idle.token_digest
+    await topologymgr.apply_member(replace(member, tokens=("fe", "1"), epoch=5))
+    changed = await reporter.membership_view(ViewRequest("idle", 1))
+    assert changed.members[0].token_digest != idle.token_digest
+    assert changed.next_id == first.next_id
+    lookup.assert_not_called()
 
 
 async def test_vnode_pages_preserve_token_width_and_arcs_across_page_boundaries() -> (

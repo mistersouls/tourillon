@@ -17,6 +17,7 @@ from tourclient.exception import RequestRejectedError
 from tourlib import Serializer
 from tourlib.envelope import Envelope
 from tourlib.exceptions import ResponseError
+from tourlib.models.membership_view import ViewPage, ViewRequest
 from tourlib.models.vnodes import VNodesPage, VNodesRequest
 from tourlib.validation import payload_fields, validate_text
 
@@ -28,6 +29,29 @@ class MembershipService:
 
     async def vnodes(self, request: VNodesRequest) -> VNodesPage:
         kind = "membership.vnodes"
+        data = await self._request(kind, request)
+
+        try:
+            page = VNodesPage.from_dict(data)
+            page.validate_for(request)
+        except (ValueError, TypeError) as exc:
+            raise ResponseError(f"invalid {kind} response: {exc}") from exc
+
+        return page
+
+    async def view(self, request: ViewRequest) -> ViewPage:
+        kind = "membership.view"
+        data = await self._request(kind, request)
+
+        try:
+            page = ViewPage.from_dict(data)
+            page.validate_for(request)
+        except (ValueError, TypeError) as exc:
+            raise ResponseError(f"invalid {kind} response: {exc}") from exc
+
+        return page
+
+    async def _request(self, kind: str, request: VNodesRequest | ViewRequest) -> object:
         response = await self._transport.request(kind=kind, document=request)
 
         if response.mode != Envelope.MODE_RPC or response.kind not in (
@@ -43,10 +67,7 @@ class MembershipService:
                 details = payload_fields(data, "message")
                 validate_text(details["message"], "message", nonblank=True)
                 raise RequestRejectedError(kind, details)
-
-            page = VNodesPage.from_dict(data)
-            page.validate_for(request)
         except (ValueError, TypeError) as exc:
             raise ResponseError(f"invalid {kind} response: {exc}") from exc
 
-        return page
+        return data

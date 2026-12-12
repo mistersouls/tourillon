@@ -23,9 +23,35 @@ from tourclient.core.transport import Transport
 from tourclient.exception import RequestRejectedError
 from tourlib.adapter import MsgPackSerializer
 from tourlib.exceptions import ResponseError
+from tourlib.models.membership_view import MemberView, ViewPage, ViewRequest
 from tourlib.models.vnodes import VNodeEntry, VNodesPage, VNodesRequest
 
 pytestmark = pytest.mark.tourctl
+
+
+async def test_view_decodes_only_propagated_fields_and_checks_page_bounds() -> None:
+    transport = AsyncMock(spec=Transport)
+    codec = MsgPackSerializer()
+    service = MembershipService(transport, codec)
+    request = ViewRequest("b", 1)
+    page = ViewPage("a", (MemberView("b", "b:2", "READY", 8, bytes(32)),), "c")
+    transport.request.return_value = make_envelope(
+        kind="membership.view.accept", payload=codec.encode(page.to_dict())
+    )
+
+    assert await service.view(request) == page
+    transport.request.assert_awaited_once_with(kind="membership.view", document=request)
+
+    with pytest.raises(ResponseError, match="precedes"):
+        await service.view(ViewRequest("c", 1))
+
+    bad = page.to_dict()
+    bad["members"][0]["probe"] = "ALIVE"
+    transport.request.return_value = make_envelope(
+        kind="membership.view.accept", payload=codec.encode(bad)
+    )
+    with pytest.raises(ResponseError, match="expected MemberView fields"):
+        await service.view(request)
 
 
 async def test_peer_only_service_preserves_all_token_bits() -> None:

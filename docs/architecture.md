@@ -370,7 +370,7 @@ Handlers are async generators registered once per kind on the peer or client dis
 | `probe` | client, peer | `probe.ping` → `probe.pong` |
 | `kv` | client, peer | `kv.put` / `kv.get` / `kv.delete` / `kv.repair` |
 | `node` | peer | `node.list` (one membership page); `node.join`, `node.drain` (RPC event streams ending at admission or completion) |
-| `membership` | peer | `membership.vnodes` (one page of the observer's sorted ring, with full 128-bit tokens and primary PID ranges) |
+| `membership` | peer | `membership.vnodes` (sorted ring tokens and primary PID ranges); `membership.view` (one bounded page of propagated member fields, ordered by node ID) |
 | `status` | peer | `node.status` → `node.status.accept` (one report for the target node) |
 | `ae` | peer | `aediag.partitions`, `aediag.partition`, `aediag.buckets`, `aediag.bucket` |
 
@@ -380,6 +380,12 @@ the cluster and deliberately have no client service.
 `tourctl` builds on those services with cyclopts commands (`probe ping`, `node status`, `node join`, `node drain`, `put`, `get`, `delete`, `repair`). Running it without a command in a terminal opens an interactive console. `/put`, `/get`, `/delete` and `/repair` reuse a client session, report the responding node id, and reconnect without replaying a failed request. `/node join`, `/node drain` and `/node status` require an explicit peer address. They open a separate peer connection on demand, reuse it for that address, and close it before switching targets. They do not require a healthy KV connection. In-session prompt history supports arrow navigation and Ctrl+R search, while Tab completes slash commands and `/help` topics. Script commands keep their one-command session. Commands stay thin; rendering and error mapping live in `tourctl/core/`, which translates configuration, TLS/connectivity and protocol failures into actionable `SystemExit` messages instead of tracebacks.
 If several completions match, Tab inserts only their common prefix and shows the choices. Type another letter to narrow the list, or select with the arrow keys and accept with Tab. A completed command gets a trailing space if it takes an argument; `/exit`, `/quit` and completed `/help` topics do not.
 `/node list ADDRESS` requires the observer's peer address on every page. It pages that observer's membership registry by node ID without contacting members or walking the ring.
+`/membership diff ADDRESS1 ADDRESS2` reads one local registry window per peer.
+Each reports its first omitted ID; only IDs below both boundaries can be
+compared. The resume cursor identifies the next member and field for the
+same two observers. The token comparison uses a digest of sorted 128-bit
+tokens, not the membership fingerprint (which covers only IDs and epochs).
+Neither local probes nor replica data enter the comparison.
 
 Interactive and one-shot commands put one blank line before and after a text result displayed in a terminal. Successful KV headings are green and bold, field labels are bold, and errors are red; keys and values remain plain. The interactive prompt also highlights the context and node ID in cyan and uncertain writes in yellow. Set `NO_COLOR` to disable colors and bold without changing terminal spacing. JSON (including `probe ping`) and output redirected to a file or pipe have no added styles or blank lines.
 With automatic type inference, `1` and `0` are integers, `true` and `false`

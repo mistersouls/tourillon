@@ -39,6 +39,7 @@ from tourillon.core.spaces.hashspace import HashSpace
 from tourillon.core.storage.local import LocalStore
 from tourillon.core.transports.dispatcher import Dispatcher
 from tourlib.models.members import NodeListPage, NodeListRequest
+from tourlib.models.membership_view import ViewPage, ViewRequest
 from tourlib.models.status import NodeStatus
 from tourlib.models.vnodes import VNodesPage, VNodesRequest
 from tourlib.port import Persistence, Serializer
@@ -293,6 +294,9 @@ class Manager:
 
     async def vnodes(self, request: VNodesRequest) -> VNodesPage:
         return await self._reporter.vnodes(request)
+
+    async def membership_view(self, request: ViewRequest) -> ViewPage:
+        return await self._reporter.membership_view(request)
 
     async def join(self, seeds: list[str] | None = None) -> MembershipOperation:
         return await self._lifecycle.join(seeds=seeds)

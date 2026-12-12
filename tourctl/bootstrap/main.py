@@ -27,6 +27,7 @@ from tourctl.bootstrap.usecases.kv import delete, get, put, repair
 from tourctl.bootstrap.usecases.membership import membership_app
 from tourctl.bootstrap.usecases.node import node_app
 from tourctl.bootstrap.usecases.probe import probe_app
+from tourctl.core.render import JsonDocument
 
 app = App(
     name="tourctl",
@@ -77,7 +78,11 @@ def main(tokens: list[str] | None = None) -> None:
     except SystemExit as exc:
         _finish_progress_line()
 
-        if not isinstance(exc.code, str) or not sys.stderr.isatty():
+        if (
+            isinstance(exc.code, JsonDocument)
+            or not isinstance(exc.code, str)
+            or not sys.stderr.isatty()
+        ):
             raise
 
         errors.print(terminal_error(exc.code))
