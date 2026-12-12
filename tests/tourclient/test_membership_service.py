@@ -23,7 +23,14 @@ from tourclient.core.transport import Transport
 from tourclient.exception import RequestRejectedError
 from tourlib.adapter import MsgPackSerializer
 from tourlib.exceptions import ResponseError
-from tourlib.models.membership_view import MemberView, ViewPage, ViewRequest
+from tourlib.models.members import (
+    MEMBERSHIP_SYNC_RESPONSE_TIMEOUT,
+    MemberView,
+    SyncReport,
+    SyncRequest,
+    ViewPage,
+    ViewRequest,
+)
 from tourlib.models.vnodes import VNodeEntry, VNodesPage, VNodesRequest
 
 pytestmark = pytest.mark.tourctl
@@ -74,6 +81,23 @@ async def test_peer_only_service_preserves_all_token_bits() -> None:
 
     with pytest.raises(ValueError, match="not available"):
         get_service("membership", "client", transport=transport, serializer=codec)
+
+
+async def test_sync_uses_response_timeout_longer_than_server_operation() -> None:
+    transport = AsyncMock(spec=Transport)
+    codec = MsgPackSerializer()
+    request = SyncRequest("b:8001")
+    report = SyncReport("a", "b", "b:8001", "completed", 0, 0, "matching", None)
+    transport.request.return_value = make_envelope(
+        kind="membership.sync.accept", payload=codec.encode(report.to_dict())
+    )
+
+    assert await MembershipService(transport, codec).sync(request) == report
+    transport.request.assert_awaited_once_with(
+        kind="membership.sync",
+        document=request,
+        timeout=MEMBERSHIP_SYNC_RESPONSE_TIMEOUT,
+    )
 
 
 @pytest.mark.parametrize(

@@ -15,10 +15,35 @@
 from cyclopts import App
 
 from tourctl.bootstrap.usecases.common import GlobalOptions
-from tourctl.core.membership import list_vnodes
+from tourctl.core.membership import list_vnodes, sync_membership
 from tourctl.core.membership_diff import membership_diff
 
-membership_app = App(name="membership", help="Inspect the observer's membership view.")
+membership_app = App(name="membership", help="Inspect or synchronize peer membership.")
+
+
+@membership_app.command(name="sync")
+async def sync(
+    address1: str,
+    address2: str,
+    *,
+    json: bool = False,
+    opts: GlobalOptions | None = None,
+) -> str:
+    """Exchange membership updates in both directions, without copying replica data.
+
+    :param address1: Peer address (host:port) of the node that initiates the exchange.
+    :param address2: Peer address (host:port) it must contact.
+    :param json: Print the structured exchange report.
+    :param opts: Client configuration and context.
+    """
+    opts = opts or GlobalOptions()
+    return await sync_membership(
+        address1,
+        address2,
+        as_json=json,
+        tourconf=opts.tourconf,
+        context_name=opts.context,
+    )
 
 
 @membership_app.command(name="diff")

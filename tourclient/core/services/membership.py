@@ -17,7 +17,13 @@ from tourclient.exception import RequestRejectedError
 from tourlib import Serializer
 from tourlib.envelope import Envelope
 from tourlib.exceptions import ResponseError
-from tourlib.models.membership_view import ViewPage, ViewRequest
+from tourlib.models.members import (
+    MEMBERSHIP_SYNC_RESPONSE_TIMEOUT,
+    SyncReport,
+    SyncRequest,
+    ViewPage,
+    ViewRequest,
+)
 from tourlib.models.vnodes import VNodesPage, VNodesRequest
 from tourlib.validation import payload_fields, validate_text
 
@@ -51,8 +57,34 @@ class MembershipService:
 
         return page
 
-    async def _request(self, kind: str, request: VNodesRequest | ViewRequest) -> object:
-        response = await self._transport.request(kind=kind, document=request)
+    async def sync(self, request: SyncRequest) -> SyncReport:
+        data = await self._request(
+            "membership.sync", request, timeout=MEMBERSHIP_SYNC_RESPONSE_TIMEOUT
+        )
+
+        try:
+            report = SyncReport.from_dict(data)
+
+            if report.address != request.address:
+                raise ValueError("report names a different peer address")
+        except (ValueError, TypeError) as exc:
+            raise ResponseError(f"invalid membership.sync response: {exc}") from exc
+
+        return report
+
+    async def _request(
+        self,
+        kind: str,
+        request: VNodesRequest | ViewRequest | SyncRequest,
+        *,
+        timeout: float | None = None,
+    ) -> object:
+        if timeout is None:
+            response = await self._transport.request(kind=kind, document=request)
+        else:
+            response = await self._transport.request(
+                kind=kind, document=request, timeout=timeout
+            )
 
         if response.mode != Envelope.MODE_RPC or response.kind not in (
             f"{kind}.accept",

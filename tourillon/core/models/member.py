@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 import re
 from dataclasses import dataclass
 from enum import StrEnum
@@ -19,6 +20,7 @@ from typing import Any
 
 from tourillon.core.spaces.vnode import VNode
 from tourlib.exceptions import ValidationError
+from tourlib.models.members import MemberView
 from tourlib.validation import require_str, validate_node_id
 
 _TOKEN = re.compile(r"(?:0[xX])?[0-9a-fA-F]{1,32}")
@@ -65,6 +67,21 @@ class Member:
 
     def supersedes(self, other: "Member") -> bool:
         return self.epoch > other.epoch
+
+    def view(self) -> MemberView:
+        # Compare assignments, not gossip list order or the spelling of hex values.
+        digest = hashlib.sha256()
+
+        for token in sorted(int(value, 16) for value in self.tokens):
+            digest.update(token.to_bytes(16, "big"))
+
+        return MemberView(
+            self.node_id,
+            self.peer_address,
+            self.phase.name,
+            self.epoch,
+            digest.digest(),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {

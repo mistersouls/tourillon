@@ -17,7 +17,7 @@ from collections.abc import AsyncIterator
 from tourillon.bootstrap.deps import get_manager, peer_dispatcher
 from tourlib.envelope import Envelope, replay_envelope
 from tourlib.handle import DictReplier, MalformedError
-from tourlib.models.membership_view import ViewRequest
+from tourlib.models.members import SyncRequest, ViewRequest
 from tourlib.models.vnodes import VNodesRequest
 
 
@@ -63,3 +63,25 @@ async def member_view(request: Envelope) -> AsyncIterator[Envelope]:
 
     page = await manager.membership_view(query)
     yield replier.reply("membership.view.accept", page)
+
+
+@peer_dispatcher().on("membership.sync")
+async def sync(request: Envelope) -> AsyncIterator[Envelope]:
+    if request.mode != Envelope.MODE_RPC:
+        return
+
+    manager = get_manager()
+    replier = DictReplier(manager.serializer, request)
+
+    try:
+        query = replier.decode(SyncRequest)
+    except MalformedError as exc:
+        yield replay_envelope(
+            kind="membership.sync.reject",
+            request=request,
+            payload=manager.serializer.encode({"message": str(exc)}),
+        )
+        return
+
+    report = await manager.sync_membership(query)
+    yield replier.reply("membership.sync.accept", report)

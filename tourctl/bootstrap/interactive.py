@@ -43,7 +43,7 @@ from tourctl.core.peer import peer_session
 _PEER_COMMANDS = {
     "node": ("join", "drain", "status", "list"),
     "ae": ("partitions", "partition"),
-    "membership": ("vnodes", "diff"),
+    "membership": ("vnodes", "diff", "sync"),
 }
 _INTERACTIVE_COMMANDS = ("put", "get", "delete", "repair", *_PEER_COMMANDS)
 _COMMANDS_WITH_ARGUMENTS = (*(f"/{name}" for name in _INTERACTIVE_COMMANDS), "/help")

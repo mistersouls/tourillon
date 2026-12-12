@@ -373,6 +373,22 @@ def unavailable_membership(journey: Journey) -> None:
     assert report["differences"] == []
 
 
+@then("I can synchronize their membership from either explicit address")
+def sync_explicit_addresses(journey: Journey) -> None:
+    a, b = journey.nodes["A"], journey.nodes["B"]
+    # The configured client points at A, but B must initiate the first exchange.
+    report = journey.ctl(a, "membership", "sync", b.peer, a.peer, "--json")
+    assert report["local"] == b.name and report["peer"] == a.name
+    assert report["exchange"] == "completed" and report["verification"] == "matching"
+    assert report["local_updates"] == report["peer_updates"] == 1
+
+    diff = journey.ctl(a, "membership", "diff", a.peer, b.peer, "--json")
+    assert diff["status"] == "match"
+    repeat = journey.ctl(b, "membership", "sync", a.peer, b.peer, "--json")
+    assert repeat["verification"] == "matching"
+    assert repeat["local_updates"] == repeat["peer_updates"] == 0
+
+
 def partition_id(key: str, shift: int) -> int:
     serializer = MsgPackSerializer()
     address = Address(

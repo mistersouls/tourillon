@@ -21,8 +21,7 @@ from tests.helpers.status import make_node_status
 from tourillon.core.exceptions import DrainError, JoinError
 from tourlib.adapter import MsgPackSerializer
 from tourlib.envelope import Envelope, build_envelope
-from tourlib.models.members import NodeListPage, NodeListRequest
-from tourlib.models.membership_view import ViewPage, ViewRequest
+from tourlib.models.members import NodeListPage, NodeListRequest, ViewPage, ViewRequest
 from tourlib.models.status import StatusRequest
 from tourlib.models.vnodes import VNodesPage, VNodesRequest
 

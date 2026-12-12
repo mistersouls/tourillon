@@ -27,8 +27,7 @@ from tourillon.core.partition.partitioner import Partitioner
 from tourillon.core.probe.detector import PeerFailureDetector, PeerStatus
 from tourillon.core.services.status import NodeStatusReporter, _intervals
 from tourillon.core.spaces.hashspace import HashSpace
-from tourlib.models.members import MemberEntry, NodeListRequest
-from tourlib.models.membership_view import ViewRequest
+from tourlib.models.members import MemberEntry, NodeListRequest, ViewRequest
 from tourlib.models.status import Failure, ReplicaStatus, RingStatus
 from tourlib.models.vnodes import VNodeEntry, VNodesPage, VNodesRequest
 

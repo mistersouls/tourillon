@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import asyncio
-import hashlib
 from collections.abc import Awaitable, Callable, Iterable
 from heapq import nsmallest
 from operator import attrgetter
@@ -27,8 +26,13 @@ from tourillon.core.models.member import Member
 from tourillon.core.models.state import NodeState
 from tourillon.core.partition.partitioner import Partitioner, PartitionRange
 from tourillon.core.probe.detector import PeerFailureDetector
-from tourlib.models.members import MemberEntry, NodeListPage, NodeListRequest
-from tourlib.models.membership_view import MemberView, ViewPage, ViewRequest
+from tourlib.models.members import (
+    MemberEntry,
+    NodeListPage,
+    NodeListRequest,
+    ViewPage,
+    ViewRequest,
+)
 from tourlib.models.status import Failure, GossipStatus, NodeStatus, RingStatus
 from tourlib.models.vnodes import VNodeEntry, VNodesPage, VNodesRequest
 
@@ -119,7 +123,7 @@ class NodeStatusReporter:
             request.start, request.limit
         )
 
-        return ViewPage(self._node_id, tuple(_member_view(m) for m in members), next_id)
+        return ViewPage(self._node_id, tuple(m.view() for m in members), next_id)
 
     def _vnode_entry(self, item: PartitionRange) -> VNodeEntry:
         count = self._partitioner.arc_count(item.arc)
@@ -173,22 +177,6 @@ class NodeStatusReporter:
             last_ae_failure=_failure(failures["ae"]),
             last_stop_failure=_failure(failures["stop"]),
         )
-
-
-def _member_view(member: Member) -> MemberView:
-    # Compare token assignments, not gossip list order or the spelling of hex values.
-    digest = hashlib.sha256()
-
-    for token in sorted(int(value, 16) for value in member.tokens):
-        digest.update(token.to_bytes(16, "big"))
-
-    return MemberView(
-        member.node_id,
-        member.peer_address,
-        member.phase.name,
-        member.epoch,
-        digest.digest(),
-    )
 
 
 def _intervals(pids: Iterable[int]) -> tuple[tuple[int, int], ...]:

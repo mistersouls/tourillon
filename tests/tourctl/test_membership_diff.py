@@ -24,8 +24,7 @@ from tourclient.exception import RequestRejectedError
 from tourctl.bootstrap.main import main
 from tourctl.core.membership_diff import membership_diff
 from tourlib.exceptions import ResponseTimeoutError
-from tourlib.models.members import MAX_MEMBER_PAGE
-from tourlib.models.membership_view import MemberView, ViewPage, ViewRequest
+from tourlib.models.members import MAX_MEMBER_PAGE, MemberView, ViewPage, ViewRequest
 
 pytestmark = pytest.mark.tourctl
 

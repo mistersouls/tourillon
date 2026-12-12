@@ -51,6 +51,11 @@ Feature: Operate a real Tourillon database through its command-line tools
     Then comparing their peer addresses pages through their distinct members
     And comparison with a stopped observer reports an incomplete result
 
+  Scenario: Synchronize membership between two explicit peer addresses
+    Given an authorized single-node database
+    When I start a second node without joining the first
+    Then I can synchronize their membership from either explicit address
+
   Scenario: Inspect bucket cells through the operator commands
     Given an authorized single-node database
     When I list and inspect an empty bucket through the observer

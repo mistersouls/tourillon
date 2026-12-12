@@ -25,9 +25,13 @@ from tourctl.core.error import handle_error, raise_user_error
 from tourctl.core.peer import peer_service
 from tourctl.core.render import render_json, render_table
 from tourlib.exceptions import EnvelopeError
-from tourlib.helpers import parse_bind
-from tourlib.models.members import MAX_MEMBER_PAGE
-from tourlib.models.membership_view import MemberView, ViewPage, ViewRequest
+from tourlib.models.members import (
+    MAX_MEMBER_PAGE,
+    MemberView,
+    ViewPage,
+    ViewRequest,
+    validate_peer_address,
+)
 from tourlib.validation import (
     model_fields,
     validate_bool,
@@ -258,9 +262,7 @@ async def membership_diff(
 
     try:
         for address in addresses:
-            host, port = parse_bind(address)
-            if not port or any(c.isspace() or c in "/\\" for c in host):
-                raise ValueError(f"invalid peer address: {address}")
+            validate_peer_address(address)
 
         if validate_uint(limit, "limit", 1) > MAX_MEMBER_PAGE:
             raise ValueError(f"limit must be <= {MAX_MEMBER_PAGE}")

@@ -370,7 +370,7 @@ Handlers are async generators registered once per kind on the peer or client dis
 | `probe` | client, peer | `probe.ping` → `probe.pong` |
 | `kv` | client, peer | `kv.put` / `kv.get` / `kv.delete` / `kv.repair` |
 | `node` | peer | `node.list` (one membership page); `node.join`, `node.drain` (RPC event streams ending at admission or completion) |
-| `membership` | peer | `membership.vnodes` (sorted ring tokens and primary PID ranges); `membership.view` (one bounded page of propagated member fields, ordered by node ID) |
+| `membership` | peer | `membership.vnodes` (sorted ring tokens and primary PID ranges); `membership.view` (bounded member page); `membership.sync` (bounded two-way gossip exchange with an explicit target address) |
 | `status` | peer | `node.status` → `node.status.accept` (one report for the target node) |
 | `ae` | peer | `aediag.partitions`, `aediag.partition`, `aediag.buckets`, `aediag.bucket` |
 
@@ -386,6 +386,13 @@ compared. The resume cursor identifies the next member and field for the
 same two observers. The token comparison uses a digest of sorted 128-bit
 tokens, not the membership fingerprint (which covers only IDs and epochs).
 Neither local probes nor replica data enter the comparison.
+`/membership sync ADDRESS1 ADDRESS2` sends the request to the first node, which
+opens a dedicated mTLS connection to the second and runs the same ping/digest/
+delta/push cycle as periodic anti-entropy, targeted at that address rather than
+a randomly selected known member. The periodic peer selection is unchanged.
+The final ping verifies the membership fingerprint (node IDs and epochs), not
+every propagated field; `/membership diff` compares the complete exposed view.
+Counts cover only updates accepted locally or acknowledged by the peer.
 
 Interactive and one-shot commands put one blank line before and after a text result displayed in a terminal. Successful KV headings are green and bold, field labels are bold, and errors are red; keys and values remain plain. The interactive prompt also highlights the context and node ID in cyan and uncertain writes in yellow. Set `NO_COLOR` to disable colors and bold without changing terminal spacing. JSON (including `probe ping`) and output redirected to a file or pipe have no added styles or blank lines.
 With automatic type inference, `1` and `0` are integers, `true` and `false`

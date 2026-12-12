@@ -175,6 +175,7 @@ def report_parts(message: str, *, success: str) -> Iterator[tuple[str, str]]:
             "Members · ",
             "Ring · ",
             "Membership diff · ",
+            "Membership sync · ",
         )
     ):
         rows = partial(_page_parts, success=success)
