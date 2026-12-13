@@ -56,6 +56,13 @@ Feature: Operate a real Tourillon database through its command-line tools
     When I start a second node without joining the first
     Then I can synchronize their membership from either explicit address
 
+  Scenario: Run targeted replica anti-entropy between explicit peer addresses
+    Given an authorized single-node database
+    When I configure and start node B and request that it join node A
+    Then both nodes converge to the same stable ready membership
+    And I can reconcile a partition and a bucket from either explicit address
+    And targeted anti-entropy rejects identical nodes and reports an unavailable peer
+
   Scenario: Inspect bucket cells through the operator commands
     Given an authorized single-node database
     When I list and inspect an empty bucket through the observer

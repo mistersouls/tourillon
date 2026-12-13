@@ -25,6 +25,7 @@ from typing import Any
 
 from tourclient import AeService
 from tourclient.exception import RequestRejectedError, UnknownServiceError
+from tourctl.bootstrap.terminal import progress_writer
 from tourctl.core.error import ErrorProfile, handle_error, raise_user_error
 from tourctl.core.node_operation import OperationOutput
 from tourctl.core.peer import peer_service
@@ -42,11 +43,15 @@ from tourlib.models.ae import (
     PartitionsPage,
     PartitionsRequest,
     ReplicaRoot,
+    RunReport,
+    RunRequest,
     VersionEntry,
     VersionRequest,
     VersionsPage,
     VersionsRequest,
 )
+from tourlib.models.members import validate_peer_address
+from tourlib.utils.format import human_bytes
 
 PARTITIONS_ERROR_PROFILE = ErrorProfile(
     action_failed="AE partition diagnostics failed",
@@ -80,6 +85,134 @@ _RANGE = re.compile(
 )
 
 type ProgressWriter = Callable[[OperationOutput], None]
+
+
+async def run_ae(
+    address1: str,
+    request: RunRequest,
+    *,
+    as_json: bool,
+    tourconf: str | Path | None,
+    context_name: str | None,
+) -> str:
+    try:
+        validate_peer_address(address1)
+    except ValueError as exc:
+        detail = f"Invalid AE run addresses: {exc}"
+        raise_user_error(
+            render_json({"result": "failed", "error": detail}) if as_json else detail
+        )
+
+    submitted = False
+    try:
+        async with peer_service("ae", address1, tourconf, context_name) as service:
+            assert isinstance(service, AeService)
+            submitted = True
+            report = await _run_with_progress(service, request, as_json=as_json)
+    except RequestRejectedError as exc:
+        detail = f"AE run rejected by {address1}: {exc}"
+        raise_user_error(
+            render_json({"result": "failed", "error": detail}) if as_json else detail
+        )
+    except (
+        OSError,
+        TimeoutError,
+        ValueError,
+        KeyError,
+        EnvelopeError,
+        UnknownServiceError,
+    ) as exc:
+        reason = handle_error(exc, context_name)
+        detail = f"{reason}; run outcome unknown" if submitted else reason
+        if as_json:
+            raise_user_error(
+                render_json(
+                    {
+                        "addresses": [address1, request.address],
+                        "result": "unknown" if submitted else "failed",
+                        "error": detail,
+                    }
+                )
+            )
+        raise_user_error(
+            f"AE run {'outcome unknown' if submitted else 'failed'}: {detail}"
+        )
+
+    output = (
+        render_json(_run_document(address1, report))
+        if as_json
+        else render_run(address1, report)
+    )
+    if report.result != "completed":
+        raise_user_error(output)
+    return output
+
+
+async def _run_with_progress(
+    service: AeService, request: RunRequest, *, as_json: bool
+) -> RunReport:
+    if as_json:
+        return await service.run(request)
+
+    loop = asyncio.get_running_loop()
+    writer = progress_writer.get()
+    writer(OperationOutput("AE run · connecting"))
+    task = asyncio.create_task(service.run(request))
+    started = loop.time()
+    try:
+        while not task.done():
+            done, _ = await asyncio.wait((task,), timeout=5.0)
+            if not done:
+                minutes, seconds = divmod(int(loop.time() - started), 60)
+                writer(
+                    OperationOutput(
+                        f"AE run · in progress · elapsed {minutes:02}:{seconds:02}",
+                        live=True,
+                    )
+                )
+        return await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+def _run_document(address1: str, report: RunReport) -> dict[str, Any]:
+    return {
+        **report.to_dict(),
+        "addresses": [address1, report.address],
+        "progress": {
+            "pulled": report.pulled,
+            "pushed": report.pushed,
+            "pulled_bytes": report.pulled_bytes,
+            "pushed_bytes": report.pushed_bytes,
+            "scanned": report.scanned,
+            "elapsed_ms": int(report.elapsed_seconds * 1000),
+        },
+    }
+
+
+def render_run(address1: str, report: RunReport) -> str:
+    scope = f"AE run · partition: {report.pid}"
+    if report.bucket is not None:
+        scope += f" · bucket: {report.bucket}"
+    minutes, seconds = divmod(int(report.elapsed_seconds), 60)
+    lines = [
+        scope,
+        f"Initiator:  {report.initiator} ({address1})",
+        f"Peer:       {report.peer or 'unknown'} ({report.address})",
+        "",
+        f"Result:     {report.result}",
+        f"Before:     {report.before}",
+        f"After:      {report.after}",
+        f"Pulled:     {report.pulled} versions applied · {human_bytes(report.pulled_bytes)} received",
+        f"Pushed:     {report.pushed} versions applied · {human_bytes(report.pushed_bytes)} sent",
+        f"Scanned:    {report.scanned} version keys",
+        f"Elapsed:    {minutes:02}:{seconds:02}",
+    ]
+    if report.error is not None:
+        lines.append(f"Reason:     {report.error}")
+    return "\n".join(lines)
 
 
 def _ignore_progress(_update: OperationOutput) -> None:

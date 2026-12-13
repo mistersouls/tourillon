@@ -36,6 +36,7 @@ from tourctl.core.ae import (
     render_buckets,
     render_page,
     render_partition,
+    render_run,
     render_versions,
 )
 from tourctl.core.interactive import UNKNOWN_RESULT, SessionNotice
@@ -54,6 +55,7 @@ from tourlib.models.ae import (
     PartitionRoots,
     PartitionsPage,
     ReplicaRoot,
+    RunReport,
     VersionEntry,
     VersionReplica,
     VersionsPage,
@@ -242,6 +244,70 @@ def test_node_status_emphasizes_titles_and_labels_but_not_node_data(
 
     for value in ("observed at", "node-2", "131,072", "0 – 24,575", "READY"):
         assert not result.get_style_at_offset(console, result.plain.index(value))
+
+
+@pytest.mark.parametrize("interactive", [False, True])
+def test_ae_run_emphasizes_title_and_labels_without_coloring_values(
+    interactive: bool, terminal: TerminalStream
+) -> None:
+    report = render_run(
+        "127.0.0.1:8001",
+        RunReport(
+            "node-2",
+            "node-3",
+            "127.0.0.1:9001",
+            42,
+            18,
+            "completed",
+            "different",
+            "match",
+            2,
+            3,
+            1200,
+            2400,
+            10,
+            2.0,
+            None,
+        ),
+    )
+    vt = Vt100_Output(terminal, lambda: Size(rows=24, columns=100), term="xterm")
+
+    with redirect_stdout(terminal), create_app_session(output=vt):
+        if interactive:
+            ConsoleOutput().result(report)
+        else:
+            Console(file=terminal).print(terminal_result(report))
+
+    text = Text.from_ansi(terminal.getvalue().replace("\r\n", "\n"))
+    console = Console()
+
+    for label in (
+        "AE run",
+        "Initiator",
+        "Peer",
+        "Result",
+        "Before",
+        "After",
+        "Pulled",
+        "Pushed",
+        "Scanned",
+        "Elapsed",
+    ):
+        style = text.get_style_at_offset(console, text.plain.index(label))
+        assert style.bold and style.color is None
+
+    for value in (
+        "partition: 42",
+        "bucket: 18",
+        "node-2",
+        "127.0.0.1:9001",
+        "completed",
+        "different",
+        "match",
+        "2 versions applied",
+        "00:02",
+    ):
+        assert not text.get_style_at_offset(console, text.plain.index(value))
 
 
 def test_node_info_emphasizes_title_and_labels_but_not_node_data(

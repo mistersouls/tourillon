@@ -12,15 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Wire models for the read-only ``aediag.*`` operator requests and responses."""
+"""Wire models for ``aediag.*`` operator requests and responses."""
 
-from dataclasses import dataclass
+import math
+from dataclasses import asdict, dataclass
 from typing import Any, Self
 
 from tourlib.constant import MAX_KEY_LEN, MAX_NAMESPACE_LEN
+from tourlib.models.members import validate_peer_address
 from tourlib.validation import (
     model_fields,
     validate_bool,
+    validate_node_id,
     validate_node_id_size,
     validate_text,
     validate_uint,
@@ -34,6 +37,87 @@ MAX_BUCKET_PAGE = 128
 MAX_BUCKET_ID = (1 << 64) - 1
 MAX_VERSION_PAGE = 128
 MAX_VERSION_CURSOR = 4096
+AE_RUN_TIMEOUT = 120.0
+AE_RUN_CLIENT_TIMEOUT = 125.0
+
+
+@dataclass(frozen=True, slots=True)
+class RunRequest:
+    address: str
+    pid: int
+    bucket: int | None = None
+
+    def __post_init__(self) -> None:
+        validate_peer_address(self.address)
+        validate_uint(self.pid, "pid")
+        if (
+            self.bucket is not None
+            and validate_uint(self.bucket, "bucket") > MAX_BUCKET_ID
+        ):
+            raise ValueError(f"bucket must be <= {MAX_BUCKET_ID}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: object) -> Self:
+        return cls(**model_fields(data, cls))
+
+
+@dataclass(frozen=True, slots=True)
+class RunReport:
+    initiator: str
+    peer: str | None
+    address: str
+    pid: int
+    bucket: int | None
+    result: str
+    before: str
+    after: str
+    pulled: int
+    pushed: int
+    pulled_bytes: int
+    pushed_bytes: int
+    scanned: int
+    elapsed_seconds: float
+    error: str | None
+
+    def __post_init__(self) -> None:
+        validate_node_id(self.initiator, "initiator")
+        if self.peer is not None:
+            validate_node_id(self.peer, "peer")
+        RunRequest(self.address, self.pid, self.bucket)
+        if self.result not in ("completed", "incomplete", "failed"):
+            raise ValueError("invalid run result")
+        for name in ("before", "after"):
+            if getattr(self, name) not in ("match", "different", "unknown"):
+                raise ValueError(f"invalid {name} comparison")
+        if self.result == "completed" and (
+            self.peer is None or self.after != "match" or self.error is not None
+        ):
+            raise ValueError("invalid completed run")
+        for name in ("pulled", "pushed", "pulled_bytes", "pushed_bytes", "scanned"):
+            validate_uint(getattr(self, name), name)
+        _validate_elapsed(self.elapsed_seconds)
+        if self.error is not None:
+            validate_text(self.error, "error", nonblank=True)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: object) -> Self:
+        return cls(**model_fields(data, cls))
+
+
+def _validate_elapsed(value: float) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise ValueError("elapsed_seconds must be finite and non-negative")
 
 
 @dataclass(frozen=True, slots=True)

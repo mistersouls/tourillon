@@ -31,12 +31,78 @@ from tourlib.models.ae import (
     PartitionsPage,
     PartitionsRequest,
     ReplicaRoot,
+    RunReport,
+    RunRequest,
     VersionRequest,
     VersionsPage,
     VersionsRequest,
 )
 
 pytestmark = pytest.mark.tourillon
+
+
+@pytest.mark.parametrize("valid", [True, False])
+async def test_run_handler_accepts_or_rejects_payload(monkeypatch, valid) -> None:
+    serializer = MsgPackSerializer()
+    report = RunReport(
+        "node-1",
+        "node-2",
+        "localhost:1234",
+        42,
+        None,
+        "completed",
+        "match",
+        "match",
+        0,
+        0,
+        0,
+        0,
+        0,
+        0.1,
+        None,
+    )
+    seen = []
+
+    async def run_ae(request):
+        seen.append(request)
+        return report
+
+    monkeypatch.setattr(
+        ae, "get_manager", lambda: SimpleNamespace(serializer=serializer, run_ae=run_ae)
+    )
+    document = RunRequest("localhost:1234", 42).to_dict() if valid else {}
+    request = make_envelope(kind="aediag.run", payload=serializer.encode(document))
+    responses = [response async for response in ae.run(request)]
+    assert len(responses) == 1
+    assert responses[0].correlation_id == request.correlation_id
+    assert responses[0].kind == f"aediag.run.{'accept' if valid else 'reject'}"
+    payload = serializer.decode(responses[0].payload)
+    if valid:
+        assert payload == report.to_dict()
+        assert seen == [RunRequest("localhost:1234", 42)]
+    else:
+        assert payload["code"] == AntiEntropyRejectError.INVALID
+        assert not seen
+
+
+async def test_run_handler_reports_domain_rejection(monkeypatch) -> None:
+    serializer = MsgPackSerializer()
+
+    async def reject(_request):
+        raise AntiEntropyRejectError(
+            AntiEntropyRejectError.NOT_REPLICA, "not a replica"
+        )
+
+    monkeypatch.setattr(
+        ae, "get_manager", lambda: SimpleNamespace(serializer=serializer, run_ae=reject)
+    )
+    request = make_envelope(
+        kind="aediag.run",
+        payload=serializer.encode(RunRequest("localhost:1234", 42).to_dict()),
+    )
+    response = [response async for response in ae.run(request)][0]
+    assert response.kind == "aediag.run.reject"
+    assert serializer.decode(response.payload)["reason"] == "not a replica"
 
 
 class _Diagnostics:

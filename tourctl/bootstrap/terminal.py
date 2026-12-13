@@ -161,11 +161,19 @@ def _titled_parts(
         yield from rows(line)
 
 
+def _run_parts(line: str) -> Iterator[tuple[str, str]]:
+    label, separator, value = line.partition(":")
+    yield "bold" if separator else "", label
+    yield "", separator + value
+
+
 def report_parts(message: str, *, success: str) -> Iterator[tuple[str, str]]:
     """Separate display labels from literal values for both terminal renderers."""
     title, *lines = message.split("\n")
 
-    if title == "Node info" or title.startswith("Node status · "):
+    if title.startswith("AE run · "):
+        yield from _titled_parts(title, lines, _run_parts)
+    elif title == "Node info" or title.startswith("Node status · "):
         yield from _titled_parts(title, lines, _status_parts)
     elif title.startswith(
         (

@@ -50,6 +50,8 @@ from tourlib.models.ae import (
     PartitionsPage,
     PartitionsRequest,
     ReplicaRoot,
+    RunReport,
+    RunRequest,
     VersionEntry,
     VersionReplica,
     VersionRequest,
@@ -60,6 +62,169 @@ from tourlib.models.ae import (
 pytestmark = pytest.mark.tourctl
 ADDRESS = "127.0.0.1:7001"
 _ROOT = bytes(7) + b"\x01" + bytes(16)
+
+
+def test_run_command_targets_initiator_and_renders_report(
+    partition_service: MagicMock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    report = RunReport(
+        "node-1",
+        "node-2",
+        "localhost:7002",
+        42,
+        18,
+        "completed",
+        "different",
+        "match",
+        2,
+        3,
+        1024,
+        2048,
+        10,
+        2.0,
+        None,
+    )
+    partition_service.run = AsyncMock(return_value=report)
+    with pytest.raises(SystemExit) as exc:
+        main(["ae", "run", ADDRESS, "localhost:7002", "42", "--bucket", "18"])
+    assert exc.value.code == 0
+    output = capsys.readouterr().out
+    assert "AE run · partition: 42 · bucket: 18" in output
+    assert "Result:     completed" in output
+    assert "After:      match" in output
+    partition_service.run.assert_awaited_once_with(RunRequest("localhost:7002", 42, 18))
+
+
+def test_run_command_outputs_failed_report_as_json(
+    partition_service: MagicMock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    partition_service.run = AsyncMock(
+        return_value=RunReport(
+            "node-1",
+            None,
+            "localhost:7002",
+            42,
+            None,
+            "failed",
+            "unknown",
+            "unknown",
+            0,
+            0,
+            0,
+            0,
+            0,
+            0.1,
+            "peer unavailable",
+        )
+    )
+    with pytest.raises(SystemExit) as exc:
+        main(["ae", "run", ADDRESS, "localhost:7002", "42", "--json"])
+    assert exc.value.code != 0
+    payload = json.loads(str(exc.value.code))
+    assert payload["result"] == "failed"
+    assert payload["addresses"] == [ADDRESS, "localhost:7002"]
+    assert payload["error"] == "peer unavailable"
+
+
+def test_run_same_address_returns_initiator_identity_failure(
+    partition_service: MagicMock,
+) -> None:
+    partition_service.run = AsyncMock(
+        return_value=RunReport(
+            "node-1",
+            "node-1",
+            ADDRESS,
+            42,
+            None,
+            "failed",
+            "unknown",
+            "unknown",
+            0,
+            0,
+            0,
+            0,
+            0,
+            0.1,
+            "two distinct nodes are required",
+        )
+    )
+    with pytest.raises(SystemExit) as exc:
+        main(["ae", "run", ADDRESS, ADDRESS, "42", "--json"])
+    payload = json.loads(str(exc.value.code))
+    assert payload["result"] == "failed"
+    assert payload["peer"] == "node-1"
+    assert "distinct" in payload["error"]
+    partition_service.run.assert_awaited_once_with(RunRequest(ADDRESS, 42))
+
+
+@pytest.mark.parametrize(
+    ("address1", "address2", "pid"),
+    [(ADDRESS, "bad", "42"), ("bad", ADDRESS, "42"), (ADDRESS, ADDRESS, "-1")],
+)
+def test_run_invalid_input_emits_json_failure(address1, address2, pid) -> None:
+    with pytest.raises(SystemExit) as exc:
+        main(["ae", "run", address1, address2, pid, "--json"])
+    payload = json.loads(str(exc.value.code))
+    assert payload["result"] == "failed"
+    assert payload["error"]
+
+
+def test_run_rejection_emits_json_failure(partition_service: MagicMock) -> None:
+    partition_service.run = AsyncMock(
+        side_effect=RequestRejectedError("aediag.run", {"message": "no"})
+    )
+    with pytest.raises(SystemExit) as exc:
+        main(["ae", "run", ADDRESS, "localhost:7002", "42", "--json"])
+    payload = json.loads(str(exc.value.code))
+    assert payload["result"] == "failed"
+    assert "no" in payload["error"]
+
+
+def test_run_command_outputs_completed_report_as_json(
+    partition_service: MagicMock, capsys: pytest.CaptureFixture[str]
+) -> None:
+    partition_service.run = AsyncMock(
+        return_value=RunReport(
+            "node-1",
+            "node-2",
+            "localhost:7002",
+            42,
+            None,
+            "completed",
+            "match",
+            "match",
+            1,
+            0,
+            1024,
+            0,
+            5,
+            1.25,
+            None,
+        )
+    )
+    with pytest.raises(SystemExit) as exc:
+        main(["ae", "run", ADDRESS, "localhost:7002", "42", "--json"])
+    assert exc.value.code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["progress"]["elapsed_ms"] == 1250
+    assert payload["progress"]["pulled_bytes"] == 1024
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ConnectionRefusedError("offline"),
+        RequestRejectedError("aediag.run", {"message": "no"}),
+    ],
+)
+def test_run_command_reports_connection_or_rejection(
+    partition_service: MagicMock, capsys: pytest.CaptureFixture[str], error: Exception
+) -> None:
+    partition_service.run = AsyncMock(side_effect=error)
+    with pytest.raises(SystemExit) as exc:
+        main(["ae", "run", ADDRESS, "localhost:7002", "42"])
+    assert exc.value.code != 0
+    assert "AE run" in str(exc.value.code)
 
 
 class _Terminal(StringIO):

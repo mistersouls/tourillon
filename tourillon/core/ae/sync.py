@@ -149,6 +149,44 @@ class PeerSync:
     def tally(self) -> SessionTally:
         return self._tally
 
+    async def matches(self, pid: int, bucket: int | None = None) -> bool:
+        """Compare the whole requested scope, including versions beyond the cutoff."""
+        scope = self._scope((pid,))
+
+        if bucket is not None:
+            mine, theirs = await self._bucket_cells(scope, bucket)
+            return mine == theirs
+
+        local = await self._store.roots((pid,))
+        request = RootsRequest(scope, (local[pid].to_bytes(),))
+        response = RootsResponse.from_dict(await self._rpc("ae.roots", request))
+
+        if any(other != pid for other, _ in response.diffs):
+            raise ValueError("peer returned an unrequested partition")
+
+        return not response.diffs
+
+    async def sync_bucket(self, pid: int, bucket: int) -> None:
+        """Reconcile one bucket with fresh progress and the ordinary retention policy."""
+        scope = self._scope((pid,))
+        mine, theirs = await self._bucket_cells(scope, bucket)
+
+        if bucket <= self._cutoff_ms >> self._store.bucket_shift:
+            await self._sync_bucket(scope, bucket, theirs, mine)
+
+    async def _bucket_cells(
+        self, scope: Scope, bucket: int
+    ) -> tuple[DigestCell, DigestCell]:
+        start, stop = Bucket(pid=scope.pid, id=bucket).bounds(self._store.bucket_shift)
+        start_key = PartitionTime(Pid(scope.pid), start).key()
+        stop_key = PartitionTime(Pid(scope.pid), stop).key()
+        mine = await self._store.range_digest(start_key, stop_key)
+        response = RangeResponse.from_dict(
+            await self._rpc("ae.range", RangeRequest(scope, start_key, stop_key))
+        )
+
+        return mine, response.cell
+
     async def sync_pid(self, pid: int) -> None:
         scope = self._scope((pid,))
         after: int | None = None

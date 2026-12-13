@@ -33,6 +33,8 @@ from tourlib.models.ae import (
     PartitionsPage,
     PartitionsRequest,
     ReplicaRoot,
+    RunReport,
+    RunRequest,
     VersionEntry,
     VersionReplica,
     VersionRequest,
@@ -41,6 +43,90 @@ from tourlib.models.ae import (
 )
 
 pytestmark = pytest.mark.tourctl
+
+
+class _RunTransport:
+    def __init__(self, kind: str, document: object, mode: int = 0) -> None:
+        self.kind, self.document, self.mode = kind, document, mode
+        self.sent = None
+
+    async def request(self, kind, document, timeout):
+        self.sent = kind, document, timeout
+        return make_envelope(
+            kind=self.kind,
+            mode=self.mode,
+            payload=MsgPackSerializer().encode(self.document),
+        )
+
+
+async def test_run_service_sends_timeout_and_decodes_report() -> None:
+    request = RunRequest("localhost:1234", 42, 18)
+    report = RunReport(
+        "node-1",
+        "node-2",
+        request.address,
+        42,
+        18,
+        "completed",
+        "different",
+        "match",
+        1,
+        2,
+        3,
+        4,
+        5,
+        1.0,
+        None,
+    )
+    transport = _RunTransport("aediag.run.accept", report.to_dict())
+    assert await AeService(transport, MsgPackSerializer()).run(request) == report
+    assert transport.sent == ("aediag.run", request.to_dict(), 125.0)
+
+
+@pytest.mark.parametrize(
+    ("kind", "document", "mode", "error"),
+    [
+        (
+            "aediag.run.reject",
+            {"code": "invalid", "reason": "bad scope", "retry_after": 0.0},
+            0,
+            RequestRejectedError,
+        ),
+        ("aediag.run.reject", {}, 0, ResponseError),
+        ("aediag.run.accept", {}, 0, ResponseError),
+        ("aediag.run.other", {}, 0, ResponseError),
+        ("aediag.run.accept", {}, 1, ResponseError),
+    ],
+)
+async def test_run_service_rejects_bad_responses(kind, document, mode, error) -> None:
+    service = AeService(_RunTransport(kind, document, mode), MsgPackSerializer())
+    with pytest.raises(error):
+        await service.run(RunRequest("localhost:1234", 42))
+
+
+async def test_run_service_rejects_report_for_another_scope() -> None:
+    report = RunReport(
+        "node-1",
+        "node-2",
+        "localhost:1234",
+        43,
+        None,
+        "completed",
+        "match",
+        "match",
+        0,
+        0,
+        0,
+        0,
+        0,
+        0.0,
+        None,
+    )
+    service = AeService(
+        _RunTransport("aediag.run.accept", report.to_dict()), MsgPackSerializer()
+    )
+    with pytest.raises(ResponseError, match="scope"):
+        await service.run(RunRequest("localhost:1234", 42))
 
 
 class _Transport:

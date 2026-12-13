@@ -42,7 +42,15 @@ from tourctl.core.peer import peer_session
 
 _PEER_COMMANDS = {
     "node": ("join", "drain", "info", "status", "list"),
-    "ae": ("partitions", "partition"),
+    "ae": (
+        "partitions",
+        "partition",
+        "buckets",
+        "bucket",
+        "versions",
+        "version",
+        "run",
+    ),
     "membership": ("vnodes", "diff", "sync"),
 }
 _INTERACTIVE_COMMANDS = ("put", "get", "delete", "repair", *_PEER_COMMANDS)

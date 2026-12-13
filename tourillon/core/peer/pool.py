@@ -16,7 +16,7 @@ import asyncio
 import contextlib
 import ssl
 from collections import OrderedDict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 
 from tourillon.core.gossip.topology import TopologyManager
@@ -26,9 +26,12 @@ from tourillon.core.ports.telemetry import Telemetry
 from tourillon.core.probe.detector import FailureDetectorProvider, PeerFailureDetector
 from tourillon.core.transports.client import PeerClient
 from tourlib.constant import ENVELOPE_CONNECTION_TIMEOUT
+from tourlib.models.members import validate_peer_address
 from tourlib.transport import EnvelopeClient
+from tourlib.validation import validate_node_id
 
 logger = _logger.transport()
+CLIENT_CLOSE_TIMEOUT = 2.0
 
 
 @dataclass
@@ -90,6 +93,7 @@ class PeerPool:
         self._pool_lock = asyncio.Lock()
         self._reaper_task: asyncio.Task | None = None
         self._connecting: dict[str, PendingConnection] = {}
+        self._discovering: list[PendingConnection] = []
         self._closed = False
 
     def failure_detector(self, peer_id: str) -> PeerFailureDetector | None:
@@ -141,6 +145,140 @@ class PeerPool:
         finally:
             await self.release(peer_id, client)
 
+    @contextlib.asynccontextmanager
+    async def lease_address(
+        self,
+        address: str,
+        *,
+        identify: Callable[[EnvelopeClient], Awaitable[tuple[str, str]]],
+    ) -> AsyncIterator[EnvelopeClient]:
+        """Reserve discovery capacity and identify before lending a peer client."""
+        validate_peer_address(address)
+        async with self._pool_lock:
+            if self._closed:
+                raise RuntimeError("peer pool is shut down")
+
+            pending, victim = self._reserve(address, False)
+            self._discovering.append(pending)
+
+        discovery = PeerClient(
+            address,
+            self._tls_ctx,
+            fd=None,
+            logger=logger,
+            context=self._telemetry.inject_context,
+        )
+        adopted = False
+        try:
+            await self._close_discovery_victim(victim)
+            await asyncio.wait_for(discovery.connect(), self._connection_timeout)
+            peer_id, advertised = await identify(discovery)
+            validate_node_id(peer_id, "node_id")
+            validate_peer_address(advertised)
+            client = await self._adopt_discovery(
+                peer_id, advertised, discovery, pending
+            )
+            adopted = client is discovery
+
+            try:
+                if not adopted:
+                    await self._close_client(discovery)
+
+                yield client
+            finally:
+                await self.release(peer_id, client)
+        finally:
+            try:
+                if not adopted:
+                    await self._close_client(discovery)
+            finally:
+                async with self._pool_lock:
+                    self._discovering.remove(pending)
+                    pending.done.set()
+
+    async def _close_discovery_victim(self, victim: PeerConnection | None) -> None:
+        if victim is not None:
+            try:
+                await self._close_client(victim.client)
+            finally:
+                await victim.fd.stop()
+
+            self._telemetry.pool_evictions_total.add(
+                1, attributes={"reason": "lru_evict"}
+            )
+
+    @staticmethod
+    async def _close_client(client: EnvelopeClient) -> None:
+        await asyncio.wait_for(client.close(), CLIENT_CLOSE_TIMEOUT)
+
+    async def _adopt_discovery(
+        self,
+        peer_id: str,
+        address: str,
+        discovery: PeerClient,
+        reservation: PendingConnection,
+    ) -> EnvelopeClient:
+        while True:
+            topology = await self._topologymgr.snapshot()
+            member = topology.registry.get(peer_id)
+            bind = member.peer_address if member is not None else address
+
+            if discovery.bind != bind:
+                await self._close_client(discovery)
+
+            async with self._pool_lock:
+                if self._closed:
+                    raise RuntimeError("peer pool is shut down")
+
+                pending = self._connecting.get(peer_id)
+                if pending is None:
+                    peer = self._find_peer(peer_id)
+                    if (
+                        peer is not None
+                        and member is not None
+                        and peer.client.bind != bind
+                    ):
+                        pending = self._reserve_refresh(peer)
+                        break
+
+                    if peer is not None or discovery.bind == bind:
+                        return self._install_discovery(peer_id, discovery, reservation)
+
+                    pending = PendingConnection(reservation.category)
+                    reservation.category = "identified"
+                    self._connecting[peer_id] = pending
+                    break
+
+            await pending.done.wait()
+
+        if pending.category == "refresh":
+            return await self._finish_refresh(peer, bind, pending)
+
+        return await self._finish_connection(peer_id, bind, pending, None)
+
+    def _install_discovery(
+        self,
+        peer_id: str,
+        discovery: PeerClient,
+        reservation: PendingConnection,
+    ) -> EnvelopeClient:
+        peer = self._find_peer(peer_id)
+        if peer is not None:
+            peer.refcount += 1
+            if peer_id in self._permanents:
+                self._lru.move_to_end(peer_id)
+
+            return peer.client
+
+        fd = self._fd_provider.create(peer_id=peer_id)
+        discovery.set_failure_detector(fd)
+        self._install_connection(
+            PeerConnection(peer_id, discovery, fd), reservation.category
+        )
+        reservation.category = "identified"
+
+        return discovery
+
     async def _acquire(self, peer_id: str, *, priority: bool) -> EnvelopeClient:
         while True:
             bind = await self._bind_for(peer_id)
@@ -162,6 +300,7 @@ class PeerPool:
                         break
 
                     pending, victim = self._reserve(peer_id, priority)
+                    self._connecting[peer_id] = pending
                     break
 
             await pending.done.wait()
@@ -186,7 +325,7 @@ class PeerPool:
         self, peer_id: str, priority: bool
     ) -> tuple[PendingConnection, PeerConnection | None]:
         pending_counts = {
-            category: sum(p.category == category for p in self._connecting.values())
+            category: sum(p.category == category for p in self._pending_connections())
             for category in ("permanent", "overflow", "priority")
         }
         victim = None
@@ -211,8 +350,10 @@ class PeerPool:
             raise TimeoutError(f"peer pool is saturated; no connection for {peer_id}")
 
         pending = PendingConnection(category)
-        self._connecting[peer_id] = pending
         return pending, victim
+
+    def _pending_connections(self) -> list[PendingConnection]:
+        return [*self._connecting.values(), *self._discovering]
 
     async def _finish_connection(
         self,
@@ -318,7 +459,7 @@ class PeerPool:
             peer.retired_clients[id(client)] = (client, remaining)
         else:
             del peer.retired_clients[id(client)]
-            await client.close()
+            await self._close_client(client)
 
         if peer.ephemeral and peer.refcount == 0 and not peer.retired_clients:
             await self._remove_ephemeral(peer)
@@ -326,8 +467,10 @@ class PeerPool:
     async def _remove_ephemeral(self, peer: PeerConnection) -> None:
         self._overflows.pop(peer.peer_id, None)
         self._priority_reserve.pop(peer.peer_id, None)
-        await peer.client.close()
-        await peer.fd.stop()
+        try:
+            await self._close_client(peer.client)
+        finally:
+            await peer.fd.stop()
         self._telemetry.pool_evictions_total.add(
             1, attributes={"reason": "overflow_release"}
         )
@@ -344,7 +487,7 @@ class PeerPool:
 
         async with self._pool_lock:
             self._closed = True
-            pending = [item.done for item in self._connecting.values()]
+            pending = [item.done for item in self._pending_connections()]
 
         for done in pending:
             await done.wait()
@@ -457,6 +600,11 @@ class PeerPool:
         topology = await self._topologymgr.snapshot()
         member = topology.registry.get(peer_id)
         if member is None:
+            async with self._pool_lock:
+                peer = self._find_peer(peer_id)
+                if peer is not None:
+                    return peer.client.bind
+
             raise RuntimeError(f"unknown peer: {peer_id}")
         return member.peer_address
 
@@ -521,7 +669,7 @@ class PeerPool:
     async def _try_promote_overflow(self) -> None:
         promoted = False
         reserved = sum(
-            item.category == "permanent" for item in self._connecting.values()
+            item.category == "permanent" for item in self._pending_connections()
         )
         while len(self._permanents) + reserved < self._max_size and self._overflows:
             promote_id = min(

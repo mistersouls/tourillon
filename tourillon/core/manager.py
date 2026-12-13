@@ -38,6 +38,7 @@ from tourillon.core.services.storage import StorageService
 from tourillon.core.spaces.hashspace import HashSpace
 from tourillon.core.storage.local import LocalStore
 from tourillon.core.transports.dispatcher import Dispatcher
+from tourlib.models.ae import RunReport, RunRequest
 from tourlib.models.members import (
     NodeListPage,
     NodeListRequest,
@@ -50,7 +51,6 @@ from tourlib.models.node import NodeInfo
 from tourlib.models.status import NodeStatus
 from tourlib.models.vnodes import VNodesPage, VNodesRequest
 from tourlib.port import Persistence, Serializer
-from tourlib.transport import EnvelopeClient
 
 
 class Manager:
@@ -73,7 +73,6 @@ class Manager:
         telemetry_provider: TelemetryProvider,
     ) -> None:
         self._config = config
-        self._tls_client = tls_client
         self._partitioner = Partitioner(
             hashspace=HashSpace(bits=128), pshift=17, gshift=2
         )
@@ -311,12 +310,10 @@ class Manager:
         return await self._reporter.membership_view(request)
 
     async def sync_membership(self, request: SyncRequest) -> SyncReport:
-        client = EnvelopeClient(
-            request.address,
-            tls_ctx=self._tls_client,
-            logger=logger.transport(),
-        )
-        return await self._lifecycle.gossiper.sync_address(request.address, client)
+        return await self._lifecycle.gossiper.sync_address(request.address)
+
+    async def run_ae(self, request: RunRequest) -> RunReport:
+        return await self._lifecycle.ae_reconciler.run_manual(request)
 
     async def join(self, seeds: list[str] | None = None) -> MembershipOperation:
         return await self._lifecycle.join(seeds=seeds)

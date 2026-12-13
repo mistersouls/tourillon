@@ -25,6 +25,7 @@ from itertools import groupby
 from typing import Any
 
 from tourillon.core.ae.goal import Goal
+from tourillon.core.ae.manual import ManualRunner
 from tourillon.core.ae.obligations import ObligationQueue
 from tourillon.core.ae.sync import (
     PeerSync,
@@ -59,6 +60,7 @@ from tourillon.core.ports import Telemetry
 from tourillon.core.storage.local import LocalStore
 from tourlib import Serializer
 from tourlib.exceptions import ProtocolError
+from tourlib.models.ae import RunReport, RunRequest
 from tourlib.models.status import Failure, ReplicaStatus
 from tourlib.utils.format import human_bytes
 
@@ -249,6 +251,19 @@ class AeReconciler:
         self._obligations = ObligationQueue()
         self._batch = min(self._config.keys_per_request, MAX_PAGE_LIMIT)
         self._batch_bytes = min(config.max_batch_bytes, MAX_BATCH_BYTES)
+        self._manual = ManualRunner(
+            node_id,
+            config,
+            local_store,
+            self._tracker,
+            topologymgr,
+            peer_pool,
+            serializer,
+            self._gate,
+        )
+
+    async def run_manual(self, request: RunRequest) -> RunReport:
+        return await self._manual.run(request)
 
     @property
     def running(self) -> bool:

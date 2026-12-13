@@ -16,6 +16,7 @@ import pytest
 
 from tourlib.exceptions import ValidationError
 from tourlib.models.ae import (
+    MAX_BUCKET_ID,
     MAX_BUCKET_PAGE,
     MAX_PARTITION_PAGE,
     BucketDetail,
@@ -30,6 +31,8 @@ from tourlib.models.ae import (
     PartitionsPage,
     PartitionsRequest,
     ReplicaRoot,
+    RunReport,
+    RunRequest,
     VersionEntry,
     VersionReplica,
     VersionRequest,
@@ -38,6 +41,82 @@ from tourlib.models.ae import (
 )
 
 pytestmark = pytest.mark.tourlib
+
+
+def test_run_models_round_trip() -> None:
+    request = RunRequest("127.0.0.1:7001", 42, MAX_BUCKET_ID)
+    report = RunReport(
+        "node-1",
+        "node-2",
+        request.address,
+        42,
+        request.bucket,
+        "completed",
+        "different",
+        "match",
+        2,
+        3,
+        10,
+        20,
+        4,
+        1.25,
+        None,
+    )
+    assert RunRequest.from_dict(request.to_dict()) == request
+    assert RunReport.from_dict(report.to_dict()) == report
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"address": "bad", "pid": 42, "bucket": None},
+        {"address": "localhost:42", "pid": True, "bucket": None},
+        {"address": "localhost:42", "pid": 42, "bucket": MAX_BUCKET_ID + 1},
+        {"address": "localhost:42", "pid": 42},
+        {"address": "localhost:42", "pid": 42, "bucket": None, "extra": 0},
+    ],
+)
+def test_run_request_rejects_malformed_values(values: dict[str, object]) -> None:
+    with pytest.raises(ValueError):
+        RunRequest.from_dict(values)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("result", "other"),
+        ("before", "same"),
+        ("after", None),
+        ("after", "different"),
+        ("pulled", True),
+        ("scanned", -1),
+        ("elapsed_seconds", float("nan")),
+        ("error", ""),
+        ("initiator", ""),
+        ("peer", ""),
+    ],
+)
+def test_run_report_rejects_malformed_values(name: str, value: object) -> None:
+    report = RunReport(
+        "node-1",
+        "node-2",
+        "localhost:42",
+        42,
+        None,
+        "completed",
+        "match",
+        "match",
+        0,
+        0,
+        0,
+        0,
+        0,
+        0.0,
+        None,
+    ).to_dict()
+    report[name] = value
+    with pytest.raises(ValueError):
+        RunReport.from_dict(report)
 
 
 def test_partitions_models_round_trip_with_complete_root_bytes() -> None:

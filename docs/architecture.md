@@ -215,6 +215,11 @@ of that peer share the resulting connection; shutdown waits for in-flight
 connections. Address refresh also connects outside the lock and keeps the
 previous client alive until its leases end. Some connection cleanup paths still
 perform I/O under the pool-wide lock.
+`lease_address(address, identify=callback)` reserves capacity before opening
+a discovery connection. The required callback returns `(node_id, address)`;
+the pool then reuses an existing peer or adopts the connection, with topology
+addresses taking precedence. Identification never publishes a topology member.
+Failures and cancellation close discovery and release its reservation.
 
 Invariants:
 
@@ -249,6 +254,15 @@ The peer-only `ae` service exposes read-only operator diagnostics through
 and `aediag.bucket` for individual details.
 The observer uses its local replica view and the existing `ae.roots` exchange
 to report partition roots; it does not alter reconciliation or repair state.
+`tourctl ae run ADDRESS1 ADDRESS2 PID [--bucket BUCKET]` asks the first node
+to run one bidirectional, bounded replica session. It identifies the second
+through `node.info` inside `PeerPool.lease_address` and holds that lease for
+the exchange. Both identities must be distinct replicas of the partition;
+ordinary view and retention checks still apply. Manual sessions use fresh
+checkpoints, configured repair/scan budgets and a 120-second deadline, without
+sweep backoff or automatic retry. Final digest verification includes versions
+newer than the transfer cutoff. Reports distinguish completion, partial work
+and failure, preserving acknowledged application and record-byte counts.
 `tourctl ae partitions` follows returned cursors until its result limit, the
 end of the range or its 60-second client-side scan budget.
 `tourctl ae partition` requests one partition directly and returns a detail
@@ -387,7 +401,8 @@ same two observers. The token comparison uses a digest of sorted 128-bit
 tokens, not the membership fingerprint (which covers only IDs and epochs).
 Neither local probes nor replica data enter the comparison.
 `/membership sync ADDRESS1 ADDRESS2` sends the request to the first node, which
-opens a dedicated mTLS connection to the second and runs the same ping/digest/
+uses `PeerPool.lease_address` and a `node.info` identification callback to contact
+the second within pool limits, then runs the same ping/digest/
 delta/push cycle as periodic anti-entropy, targeted at that address rather than
 a randomly selected known member. The periodic peer selection is unchanged.
 The final ping verifies the membership fingerprint (node IDs and epochs), not

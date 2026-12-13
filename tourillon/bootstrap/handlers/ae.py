@@ -31,11 +31,29 @@ from tourlib.models.ae import (
     BucketRequest,
     PartitionRequest,
     PartitionsRequest,
+    RunRequest,
     VersionRequest,
     VersionsRequest,
 )
 
 dispatcher = peer_dispatcher()
+
+
+@dispatcher.on("aediag.run")
+async def run(request: Envelope) -> AsyncIterator[Envelope]:
+    manager = get_manager()
+    replier = DictReplier(manager.serializer, request)
+
+    try:
+        report = await manager.run_ae(replier.decode(RunRequest))
+        yield replier.reply("aediag.run.accept", report)
+    except (MalformedError, ValueError) as exc:
+        yield replier.reply(
+            "aediag.run.reject",
+            AntiEntropyRejectError(AntiEntropyRejectError.INVALID, str(exc)),
+        )
+    except AntiEntropyRejectError as exc:
+        yield replier.reply("aediag.run.reject", exc)
 
 
 @dispatcher.on("aediag.partitions")

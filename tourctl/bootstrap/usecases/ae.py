@@ -26,17 +26,60 @@ from tourctl.core.ae import (
     parse_hlc,
     parse_range,
     parse_version_range,
+    run_ae,
 )
+from tourctl.core.render import render_json
 from tourlib.models.ae import (
     BucketListRequest,
     BucketRequest,
     PartitionRequest,
     PartitionsRequest,
+    RunRequest,
     VersionRequest,
     VersionsRequest,
 )
 
-ae_app = App(name="ae", help="Replica anti-entropy diagnostics.")
+ae_app = App(name="ae", help="Replica anti-entropy diagnostics and targeted runs.")
+
+
+@ae_app.command(name="run")
+async def run(
+    address1: str,
+    address2: str,
+    pid: int,
+    *,
+    bucket: int | None = None,
+    json: bool = False,
+    opts: GlobalOptions | None = None,
+) -> str:
+    """Run anti-entropy between two explicitly selected replicas.
+
+    :param address1: Peer address of the initiating node.
+    :param address2: Peer address of the other replica.
+    :param pid: Partition ID to reconcile.
+    :param bucket: Limit reconciliation to this bucket.
+    :param json: Print the final report as JSON.
+    :param opts: Client configuration and context.
+    """
+    opts = opts or GlobalOptions()
+    try:
+        request = RunRequest(address2, pid, bucket)
+    except ValueError as exc:
+        detail = str(exc)
+        raise SystemExit(
+            render_json({"result": "failed", "error": detail}) if json else detail
+        ) from None
+
+    try:
+        return await run_ae(
+            address1,
+            request,
+            as_json=json,
+            tourconf=opts.tourconf,
+            context_name=opts.context,
+        )
+    finally:
+        _finish_progress_line()
 
 
 @ae_app.command(name="partitions")

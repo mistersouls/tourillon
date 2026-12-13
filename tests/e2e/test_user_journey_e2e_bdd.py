@@ -400,6 +400,41 @@ def partition_id(key: str, shift: int) -> int:
     return token >> (128 - shift)
 
 
+@then("I can reconcile a partition and a bucket from either explicit address")
+def run_explicit_ae(journey: Journey) -> None:
+    a, b = journey.nodes["A"], journey.nodes["B"]
+
+    for initiator, peer, options in ((b, a, ()), (a, b, ("--bucket", "0"))):
+        report = journey.ctl(
+            a, "ae", "run", initiator.peer, peer.peer, "0", *options, "--json"
+        )
+        assert (report["initiator"], report["peer"]) == (initiator.name, peer.name)
+        assert report["address"] == peer.peer and report["pid"] == 0
+        assert report["bucket"] == (0 if options else None)
+        assert (report["result"], report["before"], report["after"]) == (
+            "completed",
+            "match",
+            "match",
+        )
+        assert report["pulled"] == report["pushed"] == report["scanned"] == 0
+
+
+@then("targeted anti-entropy rejects identical nodes and reports an unavailable peer")
+def unavailable_explicit_ae(journey: Journey) -> None:
+    a, b = journey.nodes["A"], journey.nodes["B"]
+    result = journey.ctl_result(a, "ae", "run", a.peer, a.peer, "0", "--json")
+    assert result.returncode != 0
+    same = json.loads(result.stderr)
+    assert same["result"] == "failed" and "distinct" in same["error"]
+
+    journey.stop(b)
+    result = journey.ctl_result(a, "ae", "run", a.peer, b.peer, "0", "--json")
+    assert result.returncode != 0
+    report = json.loads(result.stderr)
+    assert report["result"] == "failed" and report["error"]
+    assert report["pulled"] == report["pushed"] == 0
+
+
 def replicates(ring: dict, pid: int) -> bool:
     return any(first <= pid <= last for first, last in ring["pid_ranges"])
 

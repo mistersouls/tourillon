@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import replace
+from unittest.mock import Mock
 
 import pytest
 
@@ -28,6 +30,8 @@ from tourillon.core.telemetry import build_noop_telemetry
 from tourlib.adapter import MsgPackSerializer
 from tourlib.envelope import Envelope, replay_envelope
 from tourlib.exceptions import ProtocolError
+from tourlib.models.node import NodeInfo
+from tourlib.transport import EnvelopeClient
 
 pytestmark = pytest.mark.tourillon
 
@@ -58,6 +62,10 @@ class _DirectPeer:
         self.malformed_delta = False
         self.request_error: Exception | None = None
         self.closed = False
+        self.info_kind = "node.info.accept"
+        self.info_document: object = NodeInfo(
+            node_id, "advertised:7001", "READY", 1
+        ).to_dict()
 
     async def connect(self) -> None:
         self.connected = True
@@ -74,6 +82,9 @@ class _DirectPeer:
             raise self.request_error
 
         data = self.serializer.decode(request.payload)
+
+        if request.kind == "node.info":
+            return self._reply(request, self.info_kind, self.info_document)
 
         if request.kind == "gossip.ping":
             response = await self.gossip.pong(GossipPing.from_document(data))
@@ -111,13 +122,31 @@ def _gossiper(
     node_id: str,
     topology: TopologyManager,
     serializer: MsgPackSerializer,
+    client: _DirectPeer,
 ) -> Gossiper:
+    pool = Mock(spec=PeerPool)
+
+    @asynccontextmanager
+    async def lease_address(
+        address: str,
+        *,
+        identify: Callable[[EnvelopeClient], Awaitable[tuple[str, str]]],
+    ) -> AsyncIterator[_DirectPeer]:
+        await client.connect()
+        try:
+            assert await identify(client) == ("right", "advertised:7001")
+            yield client
+        finally:
+            await client.close()
+
+    pool.lease_address = lease_address
+
     return Gossiper(
         node_id=node_id,
         config=GossipConfig(),
         stats=GossipStats(),
         topologymgr=topology,
-        peer_pool=PeerPool.__new__(PeerPool),
+        peer_pool=pool,
         serializer=serializer,
         telemetry=build_noop_telemetry(),
     )
@@ -130,9 +159,9 @@ async def test_manual_sync_runs_targeted_gossip_in_both_directions() -> None:
     await left.apply_member(local)
     await right.apply_member(remote)
     client = _DirectPeer("right", right, serializer)
-    gossiper = _gossiper("left", left, serializer)
+    gossiper = _gossiper("left", left, serializer, client)
 
-    report = await gossiper.sync_address("unlisted-peer:8001", client)
+    report = await gossiper.sync_address("unlisted-peer:8001")
 
     assert client.closed
     assert (report.local, report.peer, report.address) == (
@@ -153,9 +182,9 @@ async def test_manual_sync_is_idempotent_when_gossip_fingerprint_matches() -> No
     await left.apply_member(shared)
     await right.apply_member(replace(shared, tokens=("0xabc",)))
     client = _DirectPeer("right", right, serializer)
-    gossiper = _gossiper("left", left, serializer)
+    gossiper = _gossiper("left", left, serializer, client)
 
-    report = await gossiper.sync_address("right:8001", client)
+    report = await gossiper.sync_address("right:8001")
 
     assert (report.exchange, report.verification) == ("completed", "matching")
     assert (report.local_updates, report.peer_updates) == (0, 0)
@@ -167,9 +196,9 @@ async def test_manual_sync_reports_unavailable_peer_without_claiming_success() -
     topology = TopologyManager()
     client = _DirectPeer("right", topology, serializer)
     client.request_error = ConnectionRefusedError("peer offline")
-    gossiper = _gossiper("left", TopologyManager(), serializer)
+    gossiper = _gossiper("left", TopologyManager(), serializer, client)
 
-    report = await gossiper.sync_address("right:8001", client)
+    report = await gossiper.sync_address("right:8001")
 
     assert report.exchange == "failed"
     assert report.verification == "unknown"
@@ -184,9 +213,9 @@ async def test_lost_push_ack_is_incomplete_but_applied_updates_are_retained() ->
     await right.apply_member(_member("right"))
     client = _DirectPeer("right", right, serializer)
     client.fail_push_after_apply = True
-    gossiper = _gossiper("left", left, serializer)
+    gossiper = _gossiper("left", left, serializer, client)
 
-    report = await gossiper.sync_address("right:8001", client)
+    report = await gossiper.sync_address("right:8001")
 
     assert report.exchange == "incomplete"
     assert report.verification == "unknown"
@@ -203,14 +232,49 @@ async def test_malformed_delta_is_reported_as_incomplete() -> None:
     await right.apply_member(_member("right"))
     client = _DirectPeer("right", right, serializer)
     client.malformed_delta = True
-    gossiper = _gossiper("left", left, serializer)
+    gossiper = _gossiper("left", left, serializer, client)
 
-    report = await gossiper.sync_address("right:8001", client)
+    report = await gossiper.sync_address("right:8001")
 
     assert report.exchange == "incomplete"
     assert report.verification == "unknown"
     assert "gossip delta must be a table" in report.error
     assert client.closed
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_node_info_failure_does_not_run_membership_exchange(
+    rejected: bool,
+) -> None:
+    serializer = MsgPackSerializer()
+    left, right = TopologyManager(), TopologyManager()
+    client = _DirectPeer("right", right, serializer)
+    if rejected:
+        client.info_kind = "node.info.reject"
+    else:
+        client.info_document = {}
+
+    gossiper = _gossiper("left", left, serializer, client)
+    report = await gossiper.sync_address("right:8001")
+
+    assert report.exchange == "failed"
+    assert report.peer is None and report.error
+    assert len((await left.snapshot()).registry) == 0
+    assert client.closed
+
+
+async def test_gossip_identity_must_match_discovered_peer() -> None:
+    serializer = MsgPackSerializer()
+    left, right = TopologyManager(), TopologyManager()
+    client = _DirectPeer("different", right, serializer)
+    client.info_document = NodeInfo("right", "advertised:7001", "READY", 1).to_dict()
+    gossiper = _gossiper("left", left, serializer, client)
+
+    report = await gossiper.sync_address("right:8001")
+
+    assert report.exchange == "failed"
+    assert "does not match discovered peer" in report.error
+    assert len((await left.snapshot()).registry) == 0
 
 
 async def test_targeted_gossip_does_not_change_random_background_peer_selection(

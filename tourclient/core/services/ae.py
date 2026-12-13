@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from collections.abc import Mapping
 
 from tourclient.core.transport import Transport
@@ -20,6 +21,7 @@ from tourlib import Serializer
 from tourlib.envelope import Envelope
 from tourlib.exceptions import ResponseError
 from tourlib.models.ae import (
+    AE_RUN_CLIENT_TIMEOUT,
     BucketDetail,
     BucketListPage,
     BucketListRequest,
@@ -28,10 +30,13 @@ from tourlib.models.ae import (
     PartitionRequest,
     PartitionsPage,
     PartitionsRequest,
+    RunReport,
+    RunRequest,
     VersionRequest,
     VersionsPage,
     VersionsRequest,
 )
+from tourlib.validation import payload_fields, validate_text
 
 
 class AeService:
@@ -40,6 +45,52 @@ class AeService:
     def __init__(self, transport: Transport, serializer: Serializer) -> None:
         self._transport = transport
         self._serializer = serializer
+
+    async def run(self, request: RunRequest) -> RunReport:
+        response = await self._transport.request(
+            kind="aediag.run",
+            document=request.to_dict(),
+            timeout=AE_RUN_CLIENT_TIMEOUT,
+        )
+        if response.mode != Envelope.MODE_RPC:
+            raise ResponseError("unexpected aediag.run response mode")
+        if response.kind == "aediag.run.reject":
+            try:
+                details = payload_fields(
+                    self._serializer.decode(response.payload),
+                    "code",
+                    "reason",
+                    "retry_after",
+                )
+                validate_text(details["code"], "code", nonblank=True)
+                validate_text(details["reason"], "reason", nonblank=True)
+                retry = details["retry_after"]
+                if (
+                    isinstance(retry, bool)
+                    or not isinstance(retry, (int, float))
+                    or not math.isfinite(retry)
+                    or retry < 0
+                ):
+                    raise ValueError("invalid retry_after")
+            except (TypeError, ValueError) as exc:
+                raise ResponseError(f"invalid aediag.run rejection: {exc}") from exc
+            raise RequestRejectedError(
+                "aediag.run", {**details, "message": details["reason"]}
+            )
+        self._check_response(response, "aediag.run", "AE run")
+
+        try:
+            report = RunReport.from_dict(self._serializer.decode(response.payload))
+            if (report.address, report.pid, report.bucket) != (
+                request.address,
+                request.pid,
+                request.bucket,
+            ):
+                raise ValueError("report scope does not match request")
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ResponseError(f"invalid aediag.run response: {exc}") from exc
+
+        return report
 
     async def partitions(self, request: PartitionsRequest) -> PartitionsPage:
         response = await self._transport.request(

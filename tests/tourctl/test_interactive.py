@@ -130,6 +130,7 @@ def test_interactive_prompt_has_history_and_tab_completion() -> None:
         ("/membership d", 13, ["iff "]),
         ("/membership s", 13, ["ync "]),
         ("/ae p", 5, ["artitions ", "artition "]),
+        ("/ae r", 5, ["un "]),
         ("/help ae p", 10, ["artitions", "artition"]),
         ("/unknown", 8, []),
     ],

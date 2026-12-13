@@ -26,6 +26,7 @@ from tourillon.core.gossip.topology import TopologyManager
 from tourillon.core.log import describe, logger
 from tourillon.core.models.config import GossipConfig
 from tourillon.core.models.member import Member, MemberPhase
+from tourillon.core.peer.caller import identify_peer
 from tourillon.core.peer.pool import PeerPool
 from tourillon.core.ports.telemetry import Telemetry
 from tourlib import Serializer, ValidationError
@@ -521,11 +522,19 @@ class Gossiper:
     async def _ae_exchange(self, peer: Member, client: EnvelopeClient) -> None:
         await self._exchange(peer.node_id, client)
 
-    async def sync_address(self, address: str, client: EnvelopeClient) -> SyncReport:
+    async def sync_address(self, address: str) -> SyncReport:
         """Run this node's ordinary anti-entropy exchange against an explicit address."""
         progress = _ExchangeProgress()
         verification = "unknown"
         error = None
+        identified_peer: str | None = None
+
+        async def identify(client_: EnvelopeClient) -> tuple[str, str]:
+            nonlocal identified_peer
+            identified_peer, advertised = await self._identify_peer(client_)
+
+            assert identified_peer is not None
+            return identified_peer, advertised
 
         try:
             self._stats.ae_cycles_total += 1
@@ -535,23 +544,23 @@ class Gossiper:
                 raise ValueError("a membership sync is already in progress")
 
             async with self._manual_sync_lock, asyncio.timeout(MEMBERSHIP_SYNC_TIMEOUT):
-                await client.connect()
-                peer_id = await self._exchange(
-                    None, client, strict=True, progress=progress
-                )
-                sender, same = await self._ping(client, strict=True)
+                async with self._peer_pool.lease_address(
+                    address, identify=identify
+                ) as client:
+                    peer_id = await self._exchange(
+                        identified_peer, client, strict=True, progress=progress
+                    )
+                    sender, same = await self._ping(client, strict=True)
 
                 if sender != peer_id:
                     raise ValueError("peer identity changed during membership sync")
 
                 verification = "matching" if same else "different"
             exchange = "completed"
-        except (*_PEER_ERRORS, ValueError, TypeError, KeyError) as exc:
+        except (*_PEER_ERRORS, ValueError, TypeError, KeyError, RuntimeError) as exc:
             error = str(exc) or type(exc).__name__
             exchange = "incomplete" if progress.peer_id is not None else "failed"
             verification = "unknown"
-        finally:
-            await client.close()
 
         return SyncReport(
             self._node_id,
@@ -563,6 +572,13 @@ class Gossiper:
             verification,
             error,
         )
+
+    async def _identify_peer(self, client: EnvelopeClient) -> tuple[str, str]:
+        node_id, address = await identify_peer(client, self._serializer)
+        if node_id == self._node_id:
+            raise ValueError("two distinct peer identities are required")
+
+        return node_id, address
 
     async def _exchange(
         self,
@@ -592,12 +608,7 @@ class Gossiper:
         pong_data: dict[str, Any] = self._serializer.decode(pong.payload)
 
         if strict:
-            fields = payload_fields(pong_data, "sender", "same")
-            peer_id = validate_node_id(fields["sender"], "sender")
-            validate_bool(fields["same"], "same")
-
-            if peer_id == self._node_id:
-                raise ValueError("two distinct peer identities are required")
+            peer_id = self._validate_sync_pong(pong_data, peer_id)
 
             if progress is not None:
                 progress.peer_id = peer_id
@@ -627,6 +638,19 @@ class Gossiper:
         await self._ae_digest_delta(peer_id, client, strict=strict, progress=progress)
 
         return peer_id
+
+    def _validate_sync_pong(self, data: object, expected: str | None) -> str:
+        fields = payload_fields(data, "sender", "same")
+        sender = validate_node_id(fields["sender"], "sender")
+        validate_bool(fields["same"], "same")
+
+        if sender == self._node_id:
+            raise ValueError("two distinct peer identities are required")
+
+        if expected is not None and sender != expected:
+            raise ValueError("gossip pong sender does not match discovered peer")
+
+        return sender
 
     async def _ping(
         self, client: EnvelopeClient, *, strict: bool = False
