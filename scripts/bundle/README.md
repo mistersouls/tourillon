@@ -15,6 +15,10 @@ One `uv sync --extra dev` installs the development tools and both product
 packages in the same environment. `tourclient` has its own workspace manifest
 and is a dependency of `tourctl`.
 
+The builder exports locked third-party dependencies with `--no-emit-workspace`.
+Workspace packages are copied separately into the bundle, not built or installed
+from the exported requirements; their transitive dependencies remain included.
+
 Each product has its own native bundle and release lifecycle. `tourillon`
 ships `tourillon` and `tourlib`; `tourctl` ships `tourctl`, `tourclient`, and
 `tourlib`. The C launcher initializes CPython through `Python.h` and runs the

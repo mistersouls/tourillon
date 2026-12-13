@@ -244,6 +244,32 @@ def test_products_have_independent_package_sets():
     assert bundle.PRODUCT_PACKAGES["tourctl"] == ("tourctl", "tourclient", "tourlib")
 
 
+@pytest.mark.tourillon
+@pytest.mark.tourctl
+@pytest.mark.parametrize("product", ["tourillon", "tourctl"])
+def test_export_locked_requirements_excludes_workspace_packages(product):
+    requirements = bundle.export_locked_requirements(bundle.Path.cwd(), product)
+    try:
+        lines = requirements.read_text(encoding="utf-8").splitlines()
+    finally:
+        requirements.unlink(missing_ok=True)
+
+    assert any(line.startswith("cryptography==") for line in lines)
+    assert any(line.startswith("cyclopts==") for line in lines)
+    assert not any("file:" in line or line.startswith("-e ") for line in lines)
+    assert not any(line.startswith("tour") for line in lines)
+
+    product_dependency = "lmdb==" if product == "tourillon" else "rich=="
+    assert any(line.startswith(product_dependency) for line in lines)
+
+
+@pytest.mark.tourillon
+@pytest.mark.tourctl
+def test_export_locked_requirements_reports_invalid_project(tmp_path):
+    with pytest.raises(subprocess.CalledProcessError):
+        bundle.export_locked_requirements(tmp_path, "tourctl")
+
+
 def test_workspace_products_inherit_shared_runtime_dependencies():
     project_root = bundle.Path.cwd()
 
