@@ -54,7 +54,7 @@ Shutdown is ordered: `NodeLifecycle.stop()` (client server → join and drain ta
 
 | Server | Bind | Dispatcher | Traffic |
 | --- | --- | --- | --- |
-| Peer | `servers.peer.bind` | `peer_dispatcher()` | `gossip.*`, `replication.*`, `ae.*`, `aediag.*`, `node.*`, `probe.*` |
+| Peer | `servers.peer.bind` | `peer_dispatcher()` | `gossip.*`, `replication.*`, `ae.*`, `aediag.*`, `kvdiag.*`, `node.*`, `probe.*` |
 | Client | `servers.client.bind` | `client_dispatcher()` | `kv.*`, `probe.*` |
 
 The peer server starts first; the client server only opens once the node has joined and reached `READY`, so clients are never routed to a node that cannot serve them.
@@ -112,6 +112,9 @@ Eligibility and roles:
 - The topology ring includes `JOINING`, `READY`, `PAUSED` and `DRAINING` members. Normal placement excludes `JOINING`, while AE tracks joining and draining members to determine sources and targets.
 - Each preference entry is annotated as readable, writable, or needing **handoff**, based on the member phase plus the local failure detector.
 - Failure detection is **local and advisory**. Two nodes may legitimately disagree about a peer's liveness; the protocol must tolerate it.
+- `kvdiag.explain` reports placement from the receiving peer endpoint's local
+  topology snapshot without accessing stored values. It reports an incomplete
+  list against the replication factor and rejects an empty ring.
 
 ---
 
@@ -383,7 +386,7 @@ Handlers are async generators registered once per kind on the peer or client dis
 | --- | --- | --- |
 | `probe` | client, peer | `probe.ping` → `probe.pong` |
 | `kv` | client, peer | `kv.put` / `kv.get` / `kv.delete` / `kv.repair` |
-| `node` | peer | `node.info` (identity and phase of the connected node); `node.list` (one membership page); `node.join`, `node.drain` (RPC event streams ending at admission or completion) |
+| `node` | peer | `node.info` (identity and phase of the connected node); `node.list` (one membership page); `node.join`, `node.drain` (RPC event streams ending at admission or completion); `kvdiag.explain` (local placement inspection) |
 | `membership` | peer | `membership.vnodes` (sorted ring tokens and primary PID ranges); `membership.view` (bounded member page); `membership.sync` (bounded two-way gossip exchange with an explicit target address) |
 | `status` | peer | `node.status` → `node.status.accept` (one report for the target node) |
 | `ae` | peer | `aediag.partitions`, `aediag.partition`, `aediag.buckets`, `aediag.bucket` |
@@ -391,7 +394,7 @@ Handlers are async generators registered once per kind on the peer or client dis
 `gossip.*`, `replication.*` and AE synchronization operations are internal to
 the cluster and deliberately have no client service.
 
-`tourctl` builds on those services with cyclopts commands (`probe ping`, `node info`, `node status`, `node join`, `node drain`, `put`, `get`, `delete`, `repair`). Running it without a command in a terminal opens an interactive console. `/put`, `/get`, `/delete` and `/repair` reuse a client session, report the responding node id, and reconnect without replaying a failed request. `/node info`, `/node join`, `/node drain` and `/node status` require an explicit peer address. They open a separate peer connection on demand, reuse it for that address, and close it before switching targets. They do not require a healthy KV connection. In-session prompt history supports arrow navigation and Ctrl+R search, while Tab completes slash commands and `/help` topics. Script commands keep their one-command session. Commands stay thin; rendering and error mapping live in `tourctl/core/`, which translates configuration, TLS/connectivity and protocol failures into actionable `SystemExit` messages instead of tracebacks.
+`tourctl` builds on those services with cyclopts commands (`probe ping`, `node info`, `node status`, `node join`, `node drain`, `put`, `get`, `delete`, `repair`, `explain`). Running it without a command in a terminal opens an interactive console. `/put`, `/get`, `/delete` and `/repair` reuse a client session, report the responding node id, and reconnect without replaying a failed request. `/node info`, `/node join`, `/node drain`, `/node status` and `/explain` require an explicit peer address. They open a separate peer connection on demand, reuse it for that address, and close it before switching targets. They do not require a healthy KV connection. In-session prompt history supports arrow navigation and Ctrl+R search, while Tab completes slash commands and `/help` topics. Script commands keep their one-command session. Commands stay thin; rendering and error mapping live in `tourctl/core/`, which translates configuration, TLS/connectivity and protocol failures into actionable `SystemExit` messages instead of tracebacks.
 If several completions match, Tab inserts only their common prefix and shows the choices. Type another letter to narrow the list, or select with the arrow keys and accept with Tab. A completed command gets a trailing space if it takes an argument; `/exit`, `/quit` and completed `/help` topics do not.
 `/node list ADDRESS` requires the observer's peer address on every page. It pages that observer's membership registry by node ID without contacting members or walking the ring.
 `/membership diff ADDRESS1 ADDRESS2` reads one local registry window per peer.

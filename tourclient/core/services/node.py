@@ -14,13 +14,14 @@
 
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import aclosing
-from typing import Literal
+from typing import Any, Literal
 
 from tourclient.core import Transport
 from tourclient.exception import RequestRejectedError
 from tourlib import Serializer
 from tourlib.envelope import Envelope
 from tourlib.exceptions import ResponseError
+from tourlib.models.explain import ExplainReport, ExplainRequest
 from tourlib.models.members import NodeListPage, NodeListRequest
 from tourlib.models.node import (
     DrainRequest,
@@ -62,6 +63,26 @@ class NodeService:
     def __init__(self, transport: Transport, serializer: Serializer) -> None:
         self._transport = transport
         self._serializer = serializer
+
+    async def explain(self, *, namespace: Any, key: Any) -> ExplainReport:
+        query = ExplainRequest(
+            namespace=self._serializer.encode(namespace),
+            key=self._serializer.encode(key),
+        )
+        response = await self._transport.request(kind="kvdiag.explain", document=query)
+        if response.mode != Envelope.MODE_RPC:
+            raise ResponseError("invalid kvdiag.explain response mode")
+        if response.kind == "kvdiag.explain.reject":
+            raise RequestRejectedError(
+                "kvdiag.explain", self._details(response.payload)
+            )
+        if response.kind != "kvdiag.explain.accept":
+            raise ResponseError(f"unexpected kvdiag.explain response: {response.kind}")
+
+        try:
+            return ExplainReport.from_dict(self._serializer.decode(response.payload))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ResponseError("invalid kvdiag.explain response payload") from exc
 
     async def info(self) -> NodeInfo:
         response = await self._transport.request(

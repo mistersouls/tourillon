@@ -64,7 +64,7 @@ SERVICE_REGISTRY: dict[str, ServiceRegistration] = {
     ),
     "node": ServiceRegistration(
         name="node",
-        # Membership pages and join/drain operations use the peer endpoint only.
+        # Node operations and placement inspection use the peer endpoint only.
         supported_endpoints=frozenset(["peer"]),  # type: ignore[arg-type]
         factory=NodeService,
     ),

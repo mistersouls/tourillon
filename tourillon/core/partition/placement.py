@@ -84,8 +84,11 @@ class SimplePlacementStrategy:
         topology = await self._topologymgr.snapshot()
         return self._placement_addr(addr, topology.ring)
 
-    async def preference_list(self, addr: Address) -> PreferenceList:
-        topology = await self._topologymgr.snapshot()
+    async def preference_list(
+        self, addr: Address, *, topology: Topology | None = None
+    ) -> PreferenceList:
+        if topology is None:
+            topology = await self._topologymgr.snapshot()
         ring = topology.ring
         placement = self._placement_addr(addr, ring)
 

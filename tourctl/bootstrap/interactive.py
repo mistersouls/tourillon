@@ -53,7 +53,7 @@ _PEER_COMMANDS = {
     ),
     "membership": ("vnodes", "diff", "sync"),
 }
-_INTERACTIVE_COMMANDS = ("put", "get", "delete", "repair", *_PEER_COMMANDS)
+_INTERACTIVE_COMMANDS = ("put", "get", "delete", "repair", "explain", *_PEER_COMMANDS)
 _COMMANDS_WITH_ARGUMENTS = (*(f"/{name}" for name in _INTERACTIVE_COMMANDS), "/help")
 _PROMPT_COMMANDS = (*_COMMANDS_WITH_ARGUMENTS, "/exit", "/quit")
 
@@ -252,7 +252,7 @@ async def _show_help(
 ) -> bool:
     if not arguments:
         output.message(
-            "Interactive commands: /put, /get, /delete, /repair, /node, /ae, /membership, /help, /exit"
+            "Interactive commands: /put, /get, /delete, /repair, /explain, /node, /ae, /membership, /help, /exit"
         )
         return True
     root, *subcommand = arguments
@@ -314,7 +314,7 @@ async def _run_command(
             output.help(app, _help_path(command_name, tokens))
             return
 
-        if command_name in _PEER_COMMANDS:
+        if command_name in _PEER_COMMANDS or command_name == "explain":
             result = await _run_peer_command(command, bound, output)
         else:
             result = await shell.execute(command, bound, command_name)

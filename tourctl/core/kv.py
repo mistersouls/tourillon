@@ -23,10 +23,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 from tourclient import KvService, client
+from tourclient.core.services.node import NodeService
 from tourclient.exception import RequestRejectedError, UnknownServiceError
 from tourctl.core.error import KV_ERROR_PROFILE, handle_error, raise_user_error
-from tourctl.core.render import render_json
+from tourctl.core.peer import peer_service
+from tourctl.core.render import render_json, render_table
 from tourlib.adapter import MsgPackSerializer
+from tourlib.exceptions import EnvelopeError
 from tourlib.models.version import Version
 
 TypeName = Literal["auto", "str", "int", "float", "bool", "json", "bytes"]
@@ -407,6 +410,71 @@ async def _run_repair(
     async with _kv_service(tourconf, context_name) as kv_service:
         result = await kv_service.repair(token=token, quorum_write=quorum_write)
         return dict(result)
+
+
+async def kv_explain(
+    *,
+    address: str,
+    key: str,
+    namespace: str,
+    key_type: TypeName = "str",
+    namespace_type: TypeName = "auto",
+    as_json: bool = False,
+    tourconf: str | Path | None = None,
+    context_name: str | None = None,
+) -> str:
+    try:
+        typed_key = _parse_typed_value(key, key_type)
+        typed_namespace = _parse_typed_value(namespace, namespace_type)
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise_user_error(f"Invalid KV input: {exc}")
+
+    try:
+        async with peer_service("node", address, tourconf, context_name) as service:
+            assert isinstance(service, NodeService)
+            report = await service.explain(namespace=typed_namespace, key=typed_key)
+    except (
+        OSError,
+        ValueError,
+        OverflowError,
+        KeyError,
+        TimeoutError,
+        UnknownServiceError,
+        RequestRejectedError,
+        EnvelopeError,
+    ) as exc:
+        raise_user_error(_kv_error_message(exc, context_name))
+
+    document = report.to_dict()
+    document["namespace"] = _json_safe(typed_namespace)
+    document["key"] = _json_safe(typed_key)
+    document["complete"] = len(report.preferences) == report.replication_factor
+    if as_json:
+        return render_json(document)
+
+    rows = [
+        (str(rank), item.node_id, item.address, item.phase, item.probe or "—")
+        for rank, item in enumerate(report.preferences, 1)
+    ]
+    lines = [
+        f"Key placement · observer: {report.observer}",
+        "",
+        f"  {'Namespace':<20}{_stringify_pretty_value(typed_namespace)}",
+        f"  {'Key':<20}{_stringify_pretty_value(typed_key)}",
+        f"  {'Partition':<20}{report.partition}",
+        "",
+    ]
+    lines.extend(
+        "    " + line
+        for line in render_table(
+            ("Preference", "Node", "Address", "Phase", "Probe"), rows
+        )
+    )
+    status = "Complete" if len(rows) == report.replication_factor else "Incomplete"
+    lines.extend(
+        ["", f"{status} preference list: {len(rows)}/{report.replication_factor}"]
+    )
+    return "\n".join(lines)
 
 
 async def kv_put(

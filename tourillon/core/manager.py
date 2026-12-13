@@ -39,6 +39,7 @@ from tourillon.core.spaces.hashspace import HashSpace
 from tourillon.core.storage.local import LocalStore
 from tourillon.core.transports.dispatcher import Dispatcher
 from tourlib.models.ae import RunReport, RunRequest
+from tourlib.models.explain import ExplainPreference, ExplainReport, ExplainRequest
 from tourlib.models.members import (
     NodeListPage,
     NodeListRequest,
@@ -49,6 +50,7 @@ from tourlib.models.members import (
 )
 from tourlib.models.node import NodeInfo
 from tourlib.models.status import NodeStatus
+from tourlib.models.version import Address
 from tourlib.models.vnodes import VNodesPage, VNodesRequest
 from tourlib.port import Persistence, Serializer
 
@@ -197,6 +199,36 @@ class Manager:
     def diagnostics(self) -> AeDiagnostics:
         """Get the read-only AE diagnostics service."""
         return self._diagnostics
+
+    async def explain(self, request: ExplainRequest) -> ExplainReport:
+        topology = await self._topologymgr.snapshot()
+        if not topology.ring:
+            raise ValueError("Cannot explain placement: the local ring is empty")
+
+        address = Address(namespace=request.namespace, key=request.key)
+        result = await self._placement_strategy.preference_list(
+            address, topology=topology
+        )
+        entries = []
+        for preference in result.preferences:
+            member = topology.registry.get(preference.node_id)
+            assert member is not None
+            detector = self._peer_pool.failure_detector(member.node_id)
+            probe = None
+            if member.node_id != self.node_id:
+                probe = detector.status().name if detector is not None else "UNKNOWN"
+            entries.append(
+                ExplainPreference(
+                    member.node_id, member.peer_address, member.phase.name, probe
+                )
+            )
+
+        return ExplainReport(
+            self.node_id,
+            result.placement.partition.pid,
+            self._placement_strategy.replication_factor,
+            tuple(entries),
+        )
 
     async def start(self, seeds: list[str] | None = None) -> None:
         """Start the Tourillon daemon.

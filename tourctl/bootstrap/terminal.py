@@ -167,13 +167,26 @@ def _run_parts(line: str) -> Iterator[tuple[str, str]]:
     yield "", separator + value
 
 
+def _explain_parts(line: str, *, success: str) -> Iterator[tuple[str, str]]:
+    if line.startswith("Incomplete preference list: "):
+        yield success.replace("green", "red"), line
+    elif line.startswith("Complete preference list: "):
+        yield success, line
+    else:
+        yield from _status_parts(line)
+
+
 def report_parts(message: str, *, success: str) -> Iterator[tuple[str, str]]:
     """Separate display labels from literal values for both terminal renderers."""
     title, *lines = message.split("\n")
 
     if title.startswith("AE run · "):
         yield from _titled_parts(title, lines, _run_parts)
-    elif title == "Node info" or title.startswith("Node status · "):
+    elif title.startswith("Key placement · "):
+        yield from _titled_parts(title, lines, partial(_explain_parts, success=success))
+    elif title == "Node info" or title.startswith(
+        ("Node status · ", "Key placement · ")
+    ):
         yield from _titled_parts(title, lines, _status_parts)
     elif title.startswith(
         (

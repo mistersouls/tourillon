@@ -40,6 +40,11 @@ Feature: Operate a real Tourillon database through its command-line tools
     Then the partition list includes empty partition zero
     And the partition detail reports its single replica as not comparable
 
+  Scenario: Explain a key without reading or writing it
+    Given an authorized single-node database
+    When I explain a typed key through the observer peer address
+    Then the placement identifies the observer and partition
+
   Scenario: Inspect complete ring tokens through the observer
     Given an authorized single-node database
     When I list the first two virtual nodes through the observer

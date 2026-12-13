@@ -115,7 +115,7 @@ def test_interactive_prompt_has_history_and_tab_completion() -> None:
         ("/g", 2, ["et "]),
         ("/get", 4, [" "]),
         ("/hel", 4, ["p "]),
-        ("/ex", 3, ["it"]),
+        ("/ex", 3, ["plain ", "it"]),
         ("/qu", 3, ["it"]),
         ("/help  g", 8, ["et"]),
         ("/g key", 2, ["et"]),
@@ -185,6 +185,7 @@ async def test_tab_completes_only_the_common_prefix_until_a_match_is_selected(
                 "/get",
                 "/delete",
                 "/repair",
+                "/explain",
                 "/node",
                 "/ae",
                 "/membership",
@@ -366,7 +367,7 @@ async def test_interactive_dispatch_handles_help_exit_and_context_options(
 
     assert await _dispatch_line(app, shell, "/help", output)
     assert capsys.readouterr().out == (
-        "\nInteractive commands: /put, /get, /delete, /repair, /node, /ae, /membership, /help, /exit\n\n"
+        "\nInteractive commands: /put, /get, /delete, /repair, /explain, /node, /ae, /membership, /help, /exit\n\n"
     )
 
     assert await _dispatch_line(app, shell, "/put --context other key value", output)
@@ -393,6 +394,8 @@ async def test_interactive_dispatch_handles_help_exit_and_context_options(
         ("/node drain --help", "--wait"),
         ("/help node list", "--cursor"),
         ("/help node info", "ADDRESS"),
+        ("/help explain", "ADDRESS"),
+        ("/explain", "ADDRESS"),
         ("/help membership vnodes", "ADDRESS"),
         ("/help membership diff", "ADDRESS2"),
         ("/help membership sync", "ADDRESS2"),

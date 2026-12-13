@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests.helpers import make_envelope
-from tourillon.bootstrap.handlers import ae
+from tourillon.bootstrap.handlers import diag as ae
 from tourillon.core.exceptions import AntiEntropyRejectError
 from tourlib.adapter import MsgPackSerializer
 from tourlib.models.ae import (

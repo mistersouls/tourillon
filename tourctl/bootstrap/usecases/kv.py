@@ -17,7 +17,39 @@ from typing import Annotated
 from cyclopts import Parameter
 
 from tourctl.bootstrap.usecases.common import GlobalOptions
-from tourctl.core.kv import TypeName, kv_delete, kv_get, kv_put, kv_repair
+from tourctl.core.kv import TypeName, kv_delete, kv_explain, kv_get, kv_put, kv_repair
+
+
+async def explain(
+    address: str,
+    key: str,
+    namespace: Annotated[str, Parameter(name=("--namespace", "-n"))] = "default",
+    key_type: TypeName = "str",
+    namespace_type: TypeName = "auto",
+    json: bool = False,
+    opts: GlobalOptions | None = None,
+) -> str:
+    """Explain key placement using the local view of an observer node.
+
+    :param address: Observer node peer address.
+    :param key: Key to locate.
+    :param namespace: Namespace containing the key.
+    :param key_type: Key input type.
+    :param namespace_type: Namespace input type.
+    :param json: Emit JSON instead of a table.
+    :param opts: Shared client options.
+    """
+    opts = opts or GlobalOptions()
+    return await kv_explain(
+        address=address,
+        key=key,
+        namespace=namespace,
+        key_type=key_type,
+        namespace_type=namespace_type,
+        as_json=json,
+        tourconf=opts.tourconf,
+        context_name=opts.context,
+    )
 
 
 async def put(

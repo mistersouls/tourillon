@@ -103,6 +103,39 @@ def running(journey: Journey) -> None:
     wait_for(lambda: journey.ready(node), "A ready on both mTLS endpoints", timeout=30)
 
 
+@when("I explain a typed key through the observer peer address")
+def explain_key(journey: Journey) -> None:
+    node = journey.nodes["A"]
+    result = journey.ctl_result(
+        node,
+        "explain",
+        node.peer,
+        "42",
+        "--key-type",
+        "int",
+        "--namespace",
+        "users",
+        "--json",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    journey.observations["explain"] = json.loads(result.stdout)
+
+
+@then("the placement identifies the observer and partition")
+def explain_result(journey: Journey) -> None:
+    result = journey.observations["explain"]
+    serializer = MsgPackSerializer()
+    address = Address(namespace=serializer.encode("users"), key=serializer.encode(42))
+    partitioner = Partitioner(hashspace=HashSpace(bits=128), pshift=17, gshift=2)
+    expected = partitioner.pid_for_hash(partitioner.space.hash(address.to_bytes()))
+    assert result["observer"] == "A"
+    assert result["key"] == 42
+    assert result["namespace"] == "users"
+    assert result["partition"] == expected
+    assert result["preferences"][0]["node_id"] == "A"
+    assert result["preferences"][0]["probe"] is None
+
+
 @when("I list and inspect partition zero through the observer")
 def inspect_partition(journey: Journey) -> None:
     node = journey.nodes["A"]
