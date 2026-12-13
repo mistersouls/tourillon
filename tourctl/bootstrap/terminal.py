@@ -165,7 +165,7 @@ def report_parts(message: str, *, success: str) -> Iterator[tuple[str, str]]:
     """Separate display labels from literal values for both terminal renderers."""
     title, *lines = message.split("\n")
 
-    if title.startswith("Node status · "):
+    if title == "Node info" or title.startswith("Node status · "):
         yield from _titled_parts(title, lines, _status_parts)
     elif title.startswith(
         (

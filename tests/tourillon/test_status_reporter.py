@@ -142,6 +142,21 @@ async def test_member_pages_use_registry_order_by_id_and_only_observe_returned_p
     assert empty.members == () and empty.cursor is None
 
 
+async def test_node_info_uses_persisted_identity_for_unpublished_node(
+    topologymgr: TopologyManager,
+) -> None:
+    reporter = _reporter("node-a", topologymgr, phase=MemberPhase.IDLE)
+
+    info = await reporter.info()
+
+    assert (info.node_id, info.address, info.phase, info.epoch) == (
+        "node-a",
+        "node-a:9000",
+        "IDLE",
+        3,
+    )
+
+
 async def test_membership_view_reads_propagated_fields_and_normalizes_tokens(
     topologymgr: TopologyManager,
 ) -> None:

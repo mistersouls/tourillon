@@ -41,7 +41,7 @@ from tourctl.core.interactive import InteractiveClientSession
 from tourctl.core.peer import peer_session
 
 _PEER_COMMANDS = {
-    "node": ("join", "drain", "status", "list"),
+    "node": ("join", "drain", "info", "status", "list"),
     "ae": ("partitions", "partition"),
     "membership": ("vnodes", "diff", "sync"),
 }

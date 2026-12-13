@@ -64,6 +64,45 @@ class DrainRequest:
         return cls(payload_fields(data, "wait")["wait"])
 
 
+@dataclass(frozen=True)
+class NodeInfoRequest:
+    """Empty request payload for node.info."""
+
+    @classmethod
+    def from_dict(cls, data: object) -> Self:
+        payload_fields(data)
+        return cls()
+
+    def to_dict(self) -> dict[str, object]:
+        return {}
+
+
+@dataclass(frozen=True)
+class NodeInfo:
+    node_id: str
+    address: str
+    phase: str
+    epoch: int
+
+    def __post_init__(self) -> None:
+        validate_node_id_size(validate_text(self.node_id, "node_id"))
+        validate_text(self.address, "address", nonblank=True)
+        validate_text(self.phase, "phase", nonblank=True)
+        validate_count(self.epoch, "epoch")
+
+    @classmethod
+    def from_dict(cls, data: object) -> Self:
+        return cls(**payload_fields(data, "node_id", "address", "phase", "epoch"))
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "node_id": self.node_id,
+            "address": self.address,
+            "phase": self.phase,
+            "epoch": self.epoch,
+        }
+
+
 class NodeStage(Enum):
     JOINING = "joining"
     BOOTSTRAPPED = "bootstrapped"

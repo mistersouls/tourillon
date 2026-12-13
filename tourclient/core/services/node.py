@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import aclosing
 from typing import Literal
 
@@ -29,6 +29,8 @@ from tourlib.models.node import (
     NodeCompleted,
     NodeFailed,
     NodeHeartbeat,
+    NodeInfo,
+    NodeInfoRequest,
     NodeOperationEvent,
     NodeProgress,
     NodeRejected,
@@ -61,6 +63,26 @@ class NodeService:
         self._transport = transport
         self._serializer = serializer
 
+    async def info(self) -> NodeInfo:
+        response = await self._transport.request(
+            kind="node.info",
+            document=NodeInfoRequest().to_dict(),
+        )
+
+        if response.mode != Envelope.MODE_RPC:
+            raise ResponseError("invalid node.info response mode")
+
+        if response.kind == "node.info.reject":
+            raise RequestRejectedError("node.info", self._details(response.payload))
+
+        if response.kind != "node.info.accept":
+            raise ResponseError(f"unexpected node.info response: {response.kind}")
+
+        try:
+            return NodeInfo.from_dict(self._serializer.decode(response.payload))
+        except (TypeError, ValueError) as exc:
+            raise ResponseError(f"invalid node.info response: {exc}") from exc
+
     async def list_members(self, request: NodeListRequest) -> NodeListPage:
         response = await self._transport.request(kind="node.list", document=request)
 
@@ -79,6 +101,14 @@ class NodeService:
             raise ResponseError(f"invalid node.list response: {exc}") from exc
 
         return page
+
+    def _details(self, payload: bytes) -> Mapping[str, object]:
+        try:
+            document = self._serializer.decode(payload)
+        except (TypeError, ValueError):
+            return {}
+
+        return document if isinstance(document, Mapping) else {}
 
     def join(self, request: JoinRequest) -> AsyncGenerator[NodeOperationEvent]:
         """Submit once; stop at acceptance or, with wait, the terminal outcome."""

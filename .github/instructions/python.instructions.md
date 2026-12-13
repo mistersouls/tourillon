@@ -23,6 +23,10 @@ Never add `__all__` outside `__init__.py`.
 - Use `Protocol` for ports, `@dataclass(frozen=True)` for value objects and wire models, `enum.Enum` for closed sets.
 - Keep cyclomatic complexity `<= 8` per function (`C901`). Extract a private helper rather than adding another branch.
 - Private module/class members are `_`-prefixed; public surface stays intentionally small.
+- Prefer typed collaborators with explicit methods over `Callable` parameters.
+  Use a callback parameter only when it is genuinely necessary, not merely to
+  forward an existing service or port method. Reuse an existing collaborator
+  before adding a new abstraction.
 - Inside instance methods, call private helpers through `self` (for example,
   `self._decode_hint(...)`), not through the concrete class name. Do not make a
   caller static just to invoke a private helper through the class.

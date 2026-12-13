@@ -22,6 +22,7 @@ from tourillon.core.exceptions import DrainError, JoinError
 from tourlib.adapter import MsgPackSerializer
 from tourlib.envelope import Envelope, build_envelope
 from tourlib.models.members import NodeListPage, NodeListRequest, ViewPage, ViewRequest
+from tourlib.models.node import NodeInfo, NodeInfoRequest
 from tourlib.models.status import StatusRequest
 from tourlib.models.vnodes import VNodesPage, VNodesRequest
 
@@ -35,6 +36,9 @@ class _ManagerStub:
 
     async def status(self):
         return make_node_status(node_id=self.node_id)
+
+    async def info(self) -> NodeInfo:
+        return NodeInfo(self.node_id, "127.0.0.1:7001", "READY", 2)
 
     async def list_members(self, request: NodeListRequest) -> NodeListPage:
         assert request == NodeListRequest(limit=2, cursor="a")
@@ -175,6 +179,40 @@ async def test_node_handler_status_rejects_invalid_request(
 
     assert len(responses) == 1
     assert responses[0].kind == "node.status.reject"
+
+
+@pytest.mark.tourillon
+@pytest.mark.asyncio
+async def test_node_handler_info_returns_local_identity_or_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _ManagerStub()
+    monkeypatch.setattr(node_handler, "get_manager", lambda: manager)
+    request = build_envelope(
+        kind="node.info",
+        payload=manager.serializer.encode(NodeInfoRequest().to_dict()),
+        schema_id=manager.serializer.schema_id,
+    )
+
+    responses = [item async for item in node_handler.info(request)]
+
+    assert len(responses) == 1
+    assert responses[0].kind == "node.info.accept"
+    assert manager.serializer.decode(responses[0].payload) == {
+        "node_id": "node-local",
+        "address": "127.0.0.1:7001",
+        "phase": "READY",
+        "epoch": 2,
+    }
+
+    malformed = build_envelope(
+        kind="node.info",
+        payload=manager.serializer.encode({"unexpected": True}),
+        schema_id=manager.serializer.schema_id,
+    )
+    (rejection,) = [item async for item in node_handler.info(malformed)]
+
+    assert rejection.kind == "node.info.reject"
 
 
 @pytest.mark.tourillon

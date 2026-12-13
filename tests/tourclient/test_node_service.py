@@ -36,6 +36,7 @@ from tourlib.models.node import (
     NodeAccepted,
     NodeCompleted,
     NodeFailed,
+    NodeInfo,
     NodeOperationEvent,
     NodeProgress,
     NodeStage,
@@ -73,7 +74,13 @@ async def peer(
             yield replay_envelope(request=request, kind=kind, payload=payload)
 
     server = await start_envelope_server(
-        {"node.join": handle, "node.drain": handle, "node.list": handle}, server_ssl
+        {
+            "node.info": handle,
+            "node.join": handle,
+            "node.drain": handle,
+            "node.list": handle,
+        },
+        server_ssl,
     )
     host, port = server.endpoint
     transport = Transport(f"{host}:{port}", client_ssl, serializer)
@@ -85,6 +92,38 @@ async def peer(
     finally:
         await transport.close()
         await server.stop()
+
+
+async def test_info_requests_local_identity(peer: _Peer) -> None:
+    info = NodeInfo("node-a", "node-a:7000", "READY", 4)
+    peer.replies.append(("node.info.accept", info.to_dict()))
+
+    assert await peer.node.info() == info
+    (request,) = peer.requests
+    assert request.kind == "node.info"
+    assert MsgPackSerializer.decode(request.payload) == {}
+
+
+@pytest.mark.parametrize(
+    ("kind", "payload", "error", "message"),
+    [
+        (
+            "node.info.reject",
+            {"message": "unavailable"},
+            RequestRejectedError,
+            "unavailable",
+        ),
+        ("node.info.unknown", {}, ResponseError, "unexpected node.info response"),
+        ("node.info.accept", {"node_id": "node-a"}, ResponseError, "invalid node.info"),
+    ],
+)
+async def test_info_reports_rejected_or_invalid_replies(
+    peer: _Peer, kind: str, payload: dict, error: type[Exception], message: str
+) -> None:
+    peer.replies.append((kind, payload))
+
+    with pytest.raises(error, match=message):
+        await peer.node.info()
 
 
 async def test_list_requests_a_single_page_after_member_id(peer: _Peer) -> None:

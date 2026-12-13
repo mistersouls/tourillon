@@ -33,6 +33,7 @@ from tourlib.models.members import (
     ViewPage,
     ViewRequest,
 )
+from tourlib.models.node import NodeInfo
 from tourlib.models.status import Failure, GossipStatus, NodeStatus, RingStatus
 from tourlib.models.vnodes import VNodeEntry, VNodesPage, VNodesRequest
 
@@ -67,20 +68,33 @@ class NodeStatusReporter:
         self._rf = replication_factor
         self._failure_detector = failure_detector
 
+    async def info(self) -> NodeInfo:
+        state = await self._load_state()
+        return self._node_info(state)
+
     async def status(self) -> NodeStatus:
         state = await self._load_state()
+        identity = self._node_info(state)
         topology = await self._topologymgr.snapshot()
         ring = await asyncio.to_thread(self._ring, topology)
 
         return NodeStatus(
             observed_at=NodeStatus.now_iso(),
+            node_id=identity.node_id,
+            address=identity.address,
+            phase=identity.phase,
+            epoch=identity.epoch,
+            ring=ring,
+            gossip=self._gossip(len(topology.registry)),
+            replica=self._reconciler.status(),
+        )
+
+    def _node_info(self, state: NodeState) -> NodeInfo:
+        return NodeInfo(
             node_id=self._node_id,
             address=self._address,
             phase=state.phase.value.upper(),
             epoch=state.epoch,
-            ring=ring,
-            gossip=self._gossip(len(topology.registry)),
-            replica=self._reconciler.status(),
         )
 
     async def list_members(self, request: NodeListRequest) -> NodeListPage:

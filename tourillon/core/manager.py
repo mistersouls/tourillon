@@ -46,6 +46,7 @@ from tourlib.models.members import (
     ViewPage,
     ViewRequest,
 )
+from tourlib.models.node import NodeInfo
 from tourlib.models.status import NodeStatus
 from tourlib.models.vnodes import VNodesPage, VNodesRequest
 from tourlib.port import Persistence, Serializer
@@ -296,6 +297,9 @@ class Manager:
 
     async def status(self) -> NodeStatus:
         return await self._reporter.status()
+
+    async def info(self) -> NodeInfo:
+        return await self._reporter.info()
 
     async def list_members(self, request: NodeListRequest) -> NodeListPage:
         return await self._reporter.list_members(request)

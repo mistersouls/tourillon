@@ -40,6 +40,7 @@ from tourctl.core.ae import (
 )
 from tourctl.core.interactive import UNKNOWN_RESULT, SessionNotice
 from tourctl.core.kv import use_kv_service
+from tourctl.core.node_info import render_info
 from tourctl.core.node_list import render_members
 from tourctl.core.node_operation import OperationOutput
 from tourctl.core.render import render_json
@@ -58,6 +59,7 @@ from tourlib.models.ae import (
     VersionsPage,
 )
 from tourlib.models.members import MemberEntry, NodeListPage
+from tourlib.models.node import NodeInfo
 
 pytestmark = pytest.mark.tourctl
 
@@ -239,6 +241,26 @@ def test_node_status_emphasizes_titles_and_labels_but_not_node_data(
         assert result.get_style_at_offset(console, result.plain.index(label)).bold
 
     for value in ("observed at", "node-2", "131,072", "0 – 24,575", "READY"):
+        assert not result.get_style_at_offset(console, result.plain.index(value))
+
+
+def test_node_info_emphasizes_title_and_labels_but_not_node_data(
+    terminal: TerminalStream,
+) -> None:
+    report = render_info(NodeInfo("node-2", "127.0.0.1:8001", "READY", 2))
+
+    with redirect_stdout(terminal):
+        result = terminal_result(report)
+
+    assert isinstance(result, Text)
+    assert result.plain == f"\n{report}\n"
+    console = Console()
+
+    for label in ("Node info", "Node ID", "Address", "Phase", "Epoch"):
+        style = result.get_style_at_offset(console, result.plain.index(label))
+        assert style.bold and style.color is None
+
+    for value in ("node-2", "127.0.0.1:8001", "READY", "2"):
         assert not result.get_style_at_offset(console, result.plain.index(value))
 
 

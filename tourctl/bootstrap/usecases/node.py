@@ -20,11 +20,33 @@ from cyclopts import App, Parameter
 
 from tourctl.bootstrap.terminal import progress_writer
 from tourctl.bootstrap.usecases.common import GlobalOptions
-from tourctl.core import node_status
+from tourctl.core import node_info, node_status
 from tourctl.core.node_list import node_list
 from tourctl.core.node_operation import OperationOutput, node_operation
 
 node_app = App(name="node", help="Node lifecycle and inspection commands.")
+
+
+@node_app.command(name="info")
+async def node_info_command(
+    address: str,
+    *,
+    json: bool = False,
+    opts: GlobalOptions | None = None,
+) -> str:
+    """Show the identity and current phase of one node.
+
+    :param address: Peer address of the node to query.
+    :param json: Print the structured information instead of text.
+    :param opts: Client configuration and context.
+    """
+    opts = opts or GlobalOptions()
+    return await node_info(
+        address=address,
+        as_json=json,
+        tourconf=opts.tourconf,
+        context_name=opts.context,
+    )
 
 
 @node_app.command(name="list")

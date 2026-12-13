@@ -13,7 +13,16 @@
 # limitations under the License.
 
 from tourctl.core.kv import kv_delete, kv_get, kv_put, kv_repair
+from tourctl.core.node_info import node_info
 from tourctl.core.probe import ping_probe
 from tourctl.core.status import node_status
 
-__all__ = ["ping_probe", "node_status", "kv_put", "kv_get", "kv_delete", "kv_repair"]
+__all__ = [
+    "ping_probe",
+    "node_info",
+    "node_status",
+    "kv_put",
+    "kv_get",
+    "kv_delete",
+    "kv_repair",
+]

@@ -23,6 +23,7 @@ from tourlib.models.node import (
     DrainRequest,
     JoinRequest,
     NodeAccepted,
+    NodeInfoRequest,
     NodeOperationEvent,
     NodeRejected,
 )
@@ -71,6 +72,29 @@ async def status(request: Envelope) -> AsyncIterator[Envelope]:
         kind="node.status.accept",
         request=request,
         payload=serializer.encode(report.to_dict()),
+    )
+
+
+@dispatcher.on("node.info")
+async def info(request: Envelope) -> AsyncIterator[Envelope]:
+    manager = get_manager()
+    serializer = manager.serializer
+
+    try:
+        DictReplier(serializer, request).decode(NodeInfoRequest)
+    except MalformedError as exc:
+        yield replay_envelope(
+            kind="node.info.reject",
+            request=request,
+            payload=serializer.encode({"message": str(exc)}),
+        )
+        return
+
+    node_info = await manager.info()
+    yield replay_envelope(
+        kind="node.info.accept",
+        request=request,
+        payload=serializer.encode(node_info.to_dict()),
     )
 
 

@@ -98,6 +98,14 @@ def test_tourillon_start_and_tourctl_node_status_success_e2e() -> None:
 
 @scenario(
     "features/tourillon_tourctl_node.feature",
+    "Inspect a node identity with tourctl",
+)
+def test_tourctl_node_info_success_e2e() -> None:
+    pass
+
+
+@scenario(
+    "features/tourillon_tourctl_node.feature",
     "A node waiting for a join reports its idle status",
 )
 def test_tourillon_idle_node_reports_status_e2e() -> None:
@@ -334,6 +342,32 @@ def when_run_node_status(node_command_context: dict[str, object]) -> None:
     )
 
 
+@when("I run the tourctl node info command against peer endpoint")
+def when_run_node_info(node_command_context: dict[str, object]) -> None:
+    tourctl_cli = node_command_context["tourctl_cli"]
+    peer_port = node_command_context["peer_port"]
+    tourconf_path = node_command_context["tourconf_path"]
+    assert isinstance(tourctl_cli, str)
+    assert isinstance(peer_port, int)
+    assert isinstance(tourconf_path, Path)
+    node_command_context["result"] = subprocess.run(
+        [
+            tourctl_cli,
+            "node",
+            "info",
+            f"127.0.0.1:{peer_port}",
+            "--tourconf",
+            str(tourconf_path),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env={**os.environ, "PYTHONIOENCODING": "utf-8", "NO_COLOR": "1"},
+        check=False,
+        timeout=COMMAND_TIMEOUT_SECONDS,
+    )
+
+
 @when("I run the tourctl node join command against peer endpoint")
 def when_run_node_join(node_command_context: dict[str, object]) -> None:
     tourctl_cli = node_command_context["tourctl_cli"]
@@ -373,6 +407,24 @@ def then_node_status_succeeds(node_command_context: dict[str, object]) -> None:
     result = node_command_context["result"]
     assert isinstance(result, subprocess.CompletedProcess)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@then("the node info command exits with zero code")
+def then_node_info_succeeds(node_command_context: dict[str, object]) -> None:
+    result = node_command_context["result"]
+    assert isinstance(result, subprocess.CompletedProcess)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@then("the node info output reports the running node")
+def then_node_info_reports_identity(node_command_context: dict[str, object]) -> None:
+    result = node_command_context["result"]
+    node_id = node_command_context["node_id"]
+    assert isinstance(result, subprocess.CompletedProcess)
+    assert isinstance(node_id, str)
+    assert result.stdout.startswith("Node info\n")
+    assert re.search(rf"^  Node ID +{re.escape(node_id)}$", result.stdout, re.MULTILINE)
+    assert re.search(r"^  Phase +READY$", result.stdout, re.MULTILINE)
 
 
 @then(
