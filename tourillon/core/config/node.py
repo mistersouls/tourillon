@@ -25,9 +25,9 @@ from tourillon.core.models.config import (
     TlsConfig,
     TourillonConfig,
 )
-from tourillon.core.models.validator import validate_node_id
 from tourlib.exceptions import ValidationError
 from tourlib.port import MtlsCrypto, Persistence
+from tourlib.validation import validate_node_id
 
 
 @dataclass(frozen=True)

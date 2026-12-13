@@ -72,7 +72,10 @@ class AeService:
     async def buckets(self, request: BucketsRequest) -> BucketsResponse:
         async with self._admit(request.scope):
             cells = await self._local_store.list_buckets(
-                request.scope.pid, request.after, request.limit
+                request.scope.pid,
+                request.after,
+                request.limit,
+                reverse=request.reverse,
             )
             cursor = cells[-1][0] if cells else None
             return BucketsResponse(

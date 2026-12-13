@@ -23,7 +23,8 @@ import pytest
 from tests.helpers import generate_ca, start_envelope_server
 from tourclient.exception import UnknownServiceError
 from tourctl.bootstrap.main import app
-from tourctl.core.probe import _probe_error_message, ping_probe
+from tourctl.core.error import PROBE_ERROR_PROFILE, handle_error
+from tourctl.core.probe import ping_probe
 from tourillon.core.config import ClientConfigGenerator
 from tourlib.adapter import CryptographyMtlsAdapter, MsgPackSerializer, TomlPersistence
 from tourlib.envelope import Envelope, replay_envelope
@@ -214,5 +215,5 @@ def test_probe_error_message_is_clear(
     context_name: str | None,
     expected: str,
 ) -> None:
-    message = _probe_error_message(exc, context_name)
+    message = handle_error(exc, context_name, PROBE_ERROR_PROFILE)
     assert expected in message

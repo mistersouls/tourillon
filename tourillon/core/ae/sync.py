@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from itertools import groupby
 from typing import Any, Literal
 
+from tourillon.core.ae.goal import Goal
 from tourillon.core.ae.view import ReplicaView
 from tourillon.core.exceptions import (
     BudgetSpentError,
@@ -104,7 +105,6 @@ class SyncProgress:
         return start_key, stop_key
 
 
-Goal = Literal["sweep", "sync_in", "sync_out", "handoff"]
 Direction = Literal["push", "pull", "skip"]
 
 
@@ -119,8 +119,7 @@ class PeerSync:
         progress: SyncProgress,
         stale: asyncio.Event,
         cutoff_ms: int,
-        *,
-        goal: Goal = "sweep",
+        goal: Goal,
     ) -> None:
         self._peer = peer
         self._caller = caller
@@ -149,6 +148,44 @@ class PeerSync:
     @property
     def tally(self) -> SessionTally:
         return self._tally
+
+    async def matches(self, pid: int, bucket: int | None = None) -> bool:
+        """Compare the whole requested scope, including versions beyond the cutoff."""
+        scope = self._scope((pid,))
+
+        if bucket is not None:
+            mine, theirs = await self._bucket_cells(scope, bucket)
+            return mine == theirs
+
+        local = await self._store.roots((pid,))
+        request = RootsRequest(scope, (local[pid].to_bytes(),))
+        response = RootsResponse.from_dict(await self._rpc("ae.roots", request))
+
+        if any(other != pid for other, _ in response.diffs):
+            raise ValueError("peer returned an unrequested partition")
+
+        return not response.diffs
+
+    async def sync_bucket(self, pid: int, bucket: int) -> None:
+        """Reconcile one bucket with fresh progress and the ordinary retention policy."""
+        scope = self._scope((pid,))
+        mine, theirs = await self._bucket_cells(scope, bucket)
+
+        if bucket <= self._cutoff_ms >> self._store.bucket_shift:
+            await self._sync_bucket(scope, bucket, theirs, mine)
+
+    async def _bucket_cells(
+        self, scope: Scope, bucket: int
+    ) -> tuple[DigestCell, DigestCell]:
+        start, stop = Bucket(pid=scope.pid, id=bucket).bounds(self._store.bucket_shift)
+        start_key = PartitionTime(Pid(scope.pid), start).key()
+        stop_key = PartitionTime(Pid(scope.pid), stop).key()
+        mine = await self._store.range_digest(start_key, stop_key)
+        response = RangeResponse.from_dict(
+            await self._rpc("ae.range", RangeRequest(scope, start_key, stop_key))
+        )
+
+        return mine, response.cell
 
     async def sync_pid(self, pid: int) -> None:
         scope = self._scope((pid,))
@@ -282,7 +319,11 @@ class PeerSync:
             self._tally.pulled += sum(
                 d == "applied" for d in await self._store.apply(records)
             )
-            self._tally.pulled_bytes += sum(r.size() for r in records)
+            size = sum(r.size() for r in records)
+            self._tally.pulled_bytes += size
+
+            if self._goal.kind == "sync_in":
+                self._goal.record(size)
 
     async def _push(self, scope: Scope, keys: list[Key]) -> None:
         while keys:
@@ -301,7 +342,11 @@ class PeerSync:
                 raise ValueError("push did not account for every submitted record")
 
             self._tally.pushed += response.applied
-            self._tally.pushed_bytes += sum(r.size() for r in records)
+            size = sum(r.size() for r in records)
+            self._tally.pushed_bytes += size
+
+            if self._goal.kind == "sync_out":
+                self._goal.record(size)
 
     async def _rpc(self, kind: str, payload: DictPayload) -> dict[str, Any]:
         if self._stale.is_set():
@@ -322,10 +367,10 @@ class PeerSync:
             now - then for now, then in zip(self._tally.copied(), before, strict=True)
         )
         logger.log(
-            logging.INFO if self._goal != "sweep" else logging.DEBUG,
+            logging.INFO if self._goal.kind != "sweep" else logging.DEBUG,
             "ae.%s page %d/%d peer=%s pids=%d..%d (%d) diverged=%d "
             "pulled=%d (%s) pushed=%d (%s) in %.2fs",
-            self._goal,
+            self._goal.kind,
             index,
             pages,
             self._peer,

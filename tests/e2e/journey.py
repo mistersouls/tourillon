@@ -101,9 +101,9 @@ class Journey:
         self.ca = root / "ca"
         self.deadline = time.monotonic() + SCENARIO_TIMEOUT
 
-    def command_timeout(self) -> float:
+    def command_timeout(self, limit: float = COMMAND_TIMEOUT) -> float:
         # Commands inside a wait share its deadline instead of extending it.
-        limits = [COMMAND_TIMEOUT, self.deadline - time.monotonic()]
+        limits = [limit, self.deadline - time.monotonic()]
         wait_deadline = _WAIT_DEADLINE.get()
         if wait_deadline is not None:
             limits.append(wait_deadline - time.monotonic())
@@ -112,9 +112,11 @@ class Journey:
             raise AssertionError(f"E2E time budget exhausted; logs: {self.root}")
         return remaining
 
-    def run(self, tool: str, *args: str) -> subprocess.CompletedProcess[str]:
+    def run(
+        self, tool: str, *args: str, limit: float = COMMAND_TIMEOUT
+    ) -> subprocess.CompletedProcess[str]:
         self.commands += 1
-        timeout = self.command_timeout()
+        timeout = self.command_timeout(limit)
         log = self.root / f"command-{self.commands:04d}.log"
         started = time.monotonic()
         try:
@@ -265,10 +267,18 @@ class Journey:
         assert not errors, errors
 
     def ctl_result(
-        self, node: Node, *args: str, config: Path | None = None
+        self,
+        node: Node,
+        *args: str,
+        config: Path | None = None,
+        limit: float = COMMAND_TIMEOUT,
     ) -> subprocess.CompletedProcess[str]:
         return self.run(
-            "tourctl", *args, "--tourconf", str(config or node.client_config)
+            "tourctl",
+            *args,
+            "--tourconf",
+            str(config or node.client_config),
+            limit=limit,
         )
 
     def ctl(self, node: Node, *args: str) -> Any:
@@ -276,13 +286,10 @@ class Journey:
         assert result.returncode == 0, result.stdout + result.stderr
         return json.loads(result.stdout)
 
-    def inspect(self, node: Node) -> dict[str, Any]:
-        chunks = self.ctl(node, "node", "inspect", node.peer, "--json")
-        assert len(chunks) == 1, chunks
-        info = chunks[0]
-        assert info["node_id"] == node.name
-        assert info["has_more"] is False
-        return info
+    def status(self, node: Node) -> dict[str, Any]:
+        report = self.ctl(node, "node", "status", node.peer, "--json")
+        assert (report["node_id"], report["address"]) == (node.name, node.peer)
+        return report
 
     def probe(self, node: Node, endpoint: str) -> dict[str, Any]:
         result = self.ctl(node, "probe", "ping", endpoint)
@@ -296,7 +303,7 @@ class Journey:
         assert node.process.poll() is None, f"{node.name} exited; logs: {self.root}"
         self.probe(node, "client")
         self.probe(node, "peer")
-        assert self.inspect(node)["self_member"]["phase"] == "READY"
+        assert self.status(node)["phase"] == "READY"
         return True
 
     def kv(

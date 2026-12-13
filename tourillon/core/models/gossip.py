@@ -18,7 +18,7 @@ from typing import Any
 
 from tourillon.core.models.member import Member
 from tourlib.exceptions import ValidationError
-from tourlib.validation import require_str
+from tourlib.validation import require_str, validate_array, validate_bool, validate_int
 
 
 @dataclass
@@ -29,9 +29,7 @@ class GossipPush:
 
     @classmethod
     def from_document(cls, data: Mapping[str, Any]) -> "GossipPush":
-        members_data = data.get("members", [])
-        if not isinstance(members_data, list):
-            raise ValidationError("members must be a list")
+        members_data = validate_array(data.get("members", []), "members")
 
         members: list[Member] = []
         for index, member_data in enumerate(members_data):
@@ -41,17 +39,9 @@ class GossipPush:
 
         return cls(
             sender=require_str(data, "sender"),
-            hop_limit=cls.as_int(data.get("hop_limit"), "hop_limit", min_value=0),
+            hop_limit=validate_int(data.get("hop_limit"), "hop_limit", minimum=0),
             members=members,
         )
-
-    @staticmethod
-    def as_int(raw: Any, field_name: str, *, min_value: int | None = None) -> int:
-        if not isinstance(raw, int) or isinstance(raw, bool):
-            raise ValidationError(f"{field_name} must be an integer")
-        if min_value is not None and raw < min_value:
-            raise ValidationError(f"{field_name} must be >= {min_value}")
-        return raw
 
 
 @dataclass
@@ -72,7 +62,7 @@ class GossipPing:
         return cls(
             sender=require_str(data, "sender"),
             fingerprint=require_str(data, "fingerprint"),
-            count=GossipPush.as_int(data.get("count"), "count", min_value=0),
+            count=validate_int(data.get("count"), "count", minimum=0),
         )
 
 
@@ -97,9 +87,7 @@ class GossipDigest:
 
     @classmethod
     def from_document(cls, data: Mapping[str, Any]) -> "GossipDigest":
-        digest_data = data.get("digest", [])
-        if not isinstance(digest_data, list):
-            raise ValidationError("digest must be a list")
+        digest_data = validate_array(data.get("digest", []), "digest")
 
         digest = [
             cls._parse_node_digest(item, index)
@@ -112,16 +100,10 @@ class GossipDigest:
 
         return cls(
             sender=require_str(data, "sender"),
-            has_more=cls._as_bool(data.get("has_more", False), "has_more"),
+            has_more=validate_bool(data.get("has_more", False), "has_more"),
             after_node_id=after_node_id,
             digest=digest,
         )
-
-    @staticmethod
-    def _as_bool(raw: Any, field_name: str) -> bool:
-        if not isinstance(raw, bool):
-            raise ValidationError(f"{field_name} must be a boolean")
-        return raw
 
     @staticmethod
     def _parse_node_digest(raw: Any, index: int) -> GossipNodeDigest:
@@ -129,9 +111,7 @@ class GossipDigest:
             raise ValidationError(f"digest[{index}] must be a table")
         return GossipNodeDigest(
             node_id=require_str(raw, "node_id"),
-            epoch=GossipPush.as_int(
-                raw.get("epoch"), f"digest[{index}].epoch", min_value=0
-            ),
+            epoch=validate_int(raw.get("epoch"), f"digest[{index}].epoch", minimum=0),
         )
 
 

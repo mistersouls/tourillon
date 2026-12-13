@@ -15,6 +15,7 @@
 import asyncio
 import base64
 import hashlib
+import json
 import re
 import shutil
 import socket
@@ -102,15 +103,193 @@ def running(journey: Journey) -> None:
     wait_for(lambda: journey.ready(node), "A ready on both mTLS endpoints", timeout=30)
 
 
+@when("I explain a typed key through the observer peer address")
+def explain_key(journey: Journey) -> None:
+    node = journey.nodes["A"]
+    result = journey.ctl_result(
+        node,
+        "explain",
+        node.peer,
+        "42",
+        "--key-type",
+        "int",
+        "--namespace",
+        "users",
+        "--json",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    journey.observations["explain"] = json.loads(result.stdout)
+
+
+@then("the placement identifies the observer and partition")
+def explain_result(journey: Journey) -> None:
+    result = journey.observations["explain"]
+    serializer = MsgPackSerializer()
+    address = Address(namespace=serializer.encode("users"), key=serializer.encode(42))
+    partitioner = Partitioner(hashspace=HashSpace(bits=128), pshift=17, gshift=2)
+    expected = partitioner.pid_for_hash(partitioner.space.hash(address.to_bytes()))
+    assert result["observer"] == "A"
+    assert result["key"] == 42
+    assert result["namespace"] == "users"
+    assert result["partition"] == expected
+    assert result["preferences"][0]["node_id"] == "A"
+    assert result["preferences"][0]["probe"] is None
+
+
+@when("I list and inspect partition zero through the observer")
+def inspect_partition(journey: Journey) -> None:
+    node = journey.nodes["A"]
+    listing = journey.ctl_result(
+        node,
+        "ae",
+        "partitions",
+        node.peer,
+        "--all",
+        "--limit",
+        "1",
+    )
+    assert listing.returncode == 0, listing.stdout + listing.stderr
+    journey.observations["partition-list"] = listing.stdout
+
+    detail = journey.ctl_result(node, "ae", "partition", node.peer, "0")
+    assert detail.returncode == 0, detail.stdout + detail.stderr
+    journey.observations["partition-detail"] = detail.stdout
+
+    auto_page = journey.ctl_result(
+        node,
+        "ae",
+        "partitions",
+        node.peer,
+        "--limit",
+        "1",
+        "--range",
+        "0:5000",
+    )
+    assert auto_page.returncode == 0, auto_page.stdout + auto_page.stderr
+    journey.observations["partition-auto-page"] = auto_page.stdout
+
+
+@then("the partition list includes empty partition zero")
+def empty_partition_listed(journey: Journey) -> None:
+    output = journey.observations["partition-list"]
+    assert re.search(r"^Partition\s+Reference root\s+Replicas$", output, re.MULTILINE)
+    assert re.search(r"^0\s+empty\s+", output, re.MULTILINE)
+
+
+@then("the partition detail reports its single replica as not comparable")
+def empty_partition_detail(journey: Journey) -> None:
+    output = journey.observations["partition-detail"]
+    assert "Result:     not comparable" in output
+    assert re.search(r"^Replica\s+Root\s+Vs reference$", output, re.MULTILINE)
+    assert re.search(r"^A\s+empty\s+reference$", output, re.MULTILINE)
+
+    auto_page = journey.observations["partition-auto-page"]
+    assert "0 partitions displayed · 5,001 scanned" in auto_page
+    assert "next cursor" not in auto_page
+    assert "Partition scan" not in auto_page
+    assert "next cursor" not in auto_page
+
+
+@when("I list and inspect an empty bucket through the observer")
+def inspect_bucket_cells(journey: Journey) -> None:
+    node = journey.nodes["A"]
+    listing = journey.ctl_result(
+        node,
+        "ae",
+        "buckets",
+        node.peer,
+        "0",
+        "--limit",
+        "1",
+    )
+    assert listing.returncode == 0, listing.stdout + listing.stderr
+    journey.observations["bucket-list"] = listing.stdout
+
+    detail = journey.ctl_result(node, "ae", "bucket", node.peer, "0", "0")
+    assert detail.returncode == 0, detail.stdout + detail.stderr
+    journey.observations["bucket-detail"] = detail.stdout
+
+
+@then("the bucket list reports no observed buckets")
+def empty_bucket_listed(journey: Journey) -> None:
+    output = journey.observations["bucket-list"]
+    assert "AE buckets · partition: 0" in output
+    assert "No buckets observed." in output
+
+
+@then("the bucket detail reports its single replica as absent")
+def empty_bucket_detail(journey: Journey) -> None:
+    output = journey.observations["bucket-detail"]
+    assert "AE bucket 0 · partition 0" in output
+    assert "Result:     absent" in output
+    assert re.search(r"^A\s+—\s+reference$", output, re.MULTILINE)
+
+
+@when("I list and inspect an absent version through the observer")
+def inspect_versions(journey: Journey) -> None:
+    node = journey.nodes["A"]
+    listing = journey.ctl_result(
+        node,
+        "ae",
+        "versions",
+        node.peer,
+        "0",
+        "0",
+        "--namespace",
+        "users",
+    )
+    assert listing.returncode == 0, listing.stdout + listing.stderr
+    journey.observations["version-list"] = listing.stdout
+
+    detail = journey.ctl_result(node, "ae", "version", node.peer, "0", "0:0:node-1")
+    assert detail.returncode == 0, detail.stdout + detail.stderr
+    journey.observations["version-detail"] = detail.stdout
+
+
+@then("the version list reports no observed versions")
+def empty_version_listed(journey: Journey) -> None:
+    output = journey.observations["version-list"]
+    assert "AE versions · partition: 0 · bucket: 0" in output
+    assert "No versions observed." in output
+
+
+@when("I list the first two virtual nodes through the observer")
+def list_first_vnodes(journey: Journey) -> None:
+    node = journey.nodes["A"]
+    result = journey.ctl_result(node, "membership", "vnodes", node.peer, "--limit", "2")
+    assert result.returncode == 0, result.stdout + result.stderr
+    journey.observations["vnodes"] = result.stdout
+
+
+@then("the token column shows both complete tokens in ring order")
+def verify_vnode_tokens(journey: Journey) -> None:
+    node = journey.nodes["A"]
+    args = ("membership", "vnodes", node.peer, "--limit", "1", "--json")
+    first = journey.ctl(node, *args)
+    assert first["observer"] == node.name and first["cursor"] == 1
+    second = journey.ctl(node, *args, "--cursor", str(first["cursor"]))
+    expected = [page["vnodes"][0]["token"] for page in (first, second)]
+    tokens = re.findall(
+        r"^(0x[0-9a-f]{32})\s+", journey.observations["vnodes"], re.MULTILINE
+    )
+    assert tokens == expected and len(tokens) == 2
+    assert int(tokens[0], 16) < int(tokens[1], 16)
+
+
+@then("the version detail reports no matching versions")
+def empty_version_detail(journey: Journey) -> None:
+    output = journey.observations["version-detail"]
+    assert "AE version · partition: 0 · bucket: 0" in output
+    assert "No matching versions observed." in output
+
+
 @given("reference data written before any other node joins")
 def references(journey: Journey) -> None:
     for index in range(12):
         key, value = f"reference-{index}", f"before-join-{index}"
         journey.put(journey.nodes["A"], key, value)
         journey.references[key] = value
-    journey.observations["initial-ring"] = journey.inspect(journey.nodes["A"])[
-        "ring_position"
-    ]
+    journey.observations["initial-ring"] = journey.status(journey.nodes["A"])["ring"]
 
 
 @when("I configure and start node B and request that it join node A")
@@ -121,24 +300,22 @@ def join(journey: Journey) -> None:
     wait_for(lambda: journey.probe(b, "peer"), "B peer endpoint", timeout=30)
     result = journey.ctl_result(b, "node", "join", b.peer, "--seeds", a.peer)
     assert result.returncode == 0, result.stdout + result.stderr
+    assert "Join requested" in result.stdout and "pending" in result.stdout
+    assert f"tourctl node status {b.peer}" in result.stdout
 
 
 def membership_snapshot(journey: Journey) -> tuple:
-    infos = [journey.inspect(node) for node in journey.nodes.values()]
-    memberships = []
-    for info in infos:
-        members = info["members"]
-        assert {member["node_id"] for member in members} == {"A", "B"}
-        assert {member["phase"] for member in members} == {"READY"}
-        memberships.append(
-            tuple(sorted((m["node_id"], m["phase"], m["epoch"]) for m in members))
-        )
-    assert memberships[0] == memberships[1]
-    assert (
-        sum(info["ring_position"]["owned_partitions"] for info in infos)
-        == infos[0]["ring_position"]["total_partitions"]
+    reports = [journey.status(node) for node in journey.nodes.values()]
+    for report in reports:
+        ring = report["ring"]
+        assert report["phase"] == "READY"
+        assert report["gossip"]["members"] == len(journey.nodes)
+        # The replication factor exceeds the node count: each node holds the grid.
+        assert ring["replicated_partitions"] == ring["total_partitions"]
+    return tuple(
+        (report["node_id"], report["epoch"], report["ring"]["vnode_ranges"])
+        for report in reports
     )
-    return memberships[0]
 
 
 @then("both nodes converge to the same stable ready membership")
@@ -158,6 +335,93 @@ def converged(journey: Journey) -> None:
         assert journey.ready(node)
 
 
+@then("I can page through both members from the observer of my choice")
+def page_members(journey: Journey) -> None:
+    a, b = journey.nodes["A"], journey.nodes["B"]
+
+    for observer in (a, b):
+        args = ("node", "list", observer.peer, "--limit", "1", "--json")
+        first = journey.ctl(a, *args)
+        assert first["cursor"] == a.name
+        last = journey.ctl(a, *args, "--cursor", first["cursor"])
+        assert last["cursor"] is None
+        assert first["observer"] == last["observer"] == observer.name
+
+        for page, node in ((first, a), (last, b)):
+            (member,) = page["members"]
+            assert (member["node_id"], member["address"], member["phase"]) == (
+                node.name,
+                node.peer,
+                "READY",
+            )
+            assert (member["probe"] is None) == (node == observer)
+            assert member["epoch"] >= 0
+
+
+@then("comparing the two peer addresses reports matching membership")
+def compare_membership(journey: Journey) -> None:
+    a, b = journey.nodes["A"], journey.nodes["B"]
+    report = journey.ctl(a, "membership", "diff", b.peer, a.peer, "--json")
+
+    assert report["addresses"] == [b.peer, a.peer]
+    assert report["observers"] == [b.name, a.name]
+    assert report["status"] == "match"
+    assert report["differences"] == [] and report["cursor"] is None
+
+
+@when("I start a second node without joining the first")
+def start_independent_observer(journey: Journey) -> None:
+    b = journey.configure("B")
+    journey.start(b)
+    wait_for(lambda: journey.ready(b), "independent node B ready", timeout=30)
+
+
+@then("comparing their peer addresses pages through their distinct members")
+def distinct_memberships(journey: Journey) -> None:
+    a, b = journey.nodes["A"], journey.nodes["B"]
+    args = ("membership", "diff", a.peer, b.peer, "--limit", "1", "--json")
+    first = journey.ctl(a, *args)
+    last = journey.ctl(a, *args, "--cursor", first["cursor"])
+
+    assert last["cursor"] is None
+    for page, node, left, right in (
+        (first, a, "present", "absent"),
+        (last, b, "absent", "present"),
+    ):
+        assert page["status"] == "different"
+        assert page["differences"] == [
+            {"node_id": node.name, "field": "member", "left": left, "right": right}
+        ]
+
+
+@then("comparison with a stopped observer reports an incomplete result")
+def unavailable_membership(journey: Journey) -> None:
+    a, b = journey.nodes["A"], journey.nodes["B"]
+    journey.stop(b)
+    result = journey.ctl_result(a, "membership", "diff", a.peer, b.peer, "--json")
+
+    assert result.returncode != 0
+    report = json.loads(result.stderr)
+    assert report["status"] == "incomplete" and report["address"] == b.peer
+    assert report["differences"] == []
+
+
+@then("I can synchronize their membership from either explicit address")
+def sync_explicit_addresses(journey: Journey) -> None:
+    a, b = journey.nodes["A"], journey.nodes["B"]
+    # The configured client points at A, but B must initiate the first exchange.
+    report = journey.ctl(a, "membership", "sync", b.peer, a.peer, "--json")
+    assert report["local"] == b.name and report["peer"] == a.name
+    assert report["exchange"] == "completed" and report["verification"] == "matching"
+    assert report["local_updates"] == report["peer_updates"] == 1
+
+    diff = journey.ctl(a, "membership", "diff", a.peer, b.peer, "--json")
+    assert diff["status"] == "match"
+    repeat = journey.ctl(b, "membership", "sync", a.peer, b.peer, "--json")
+    assert repeat["verification"] == "matching"
+    assert repeat["local_updates"] == repeat["peer_updates"] == 0
+
+
 def partition_id(key: str, shift: int) -> int:
     serializer = MsgPackSerializer()
     address = Address(
@@ -169,28 +433,53 @@ def partition_id(key: str, shift: int) -> int:
     return token >> (128 - shift)
 
 
-def owns_partition(ring: dict, pid: int) -> bool:
-    for vnode in ring["vnode_ranges"]:
-        arc = vnode["arc"]
-        if arc is None:
-            continue
-        start, end = arc
-        if start == end or (start < pid <= end):
-            return True
-        if start > end and (pid > start or pid <= end):
-            return True
-    return False
+@then("I can reconcile a partition and a bucket from either explicit address")
+def run_explicit_ae(journey: Journey) -> None:
+    a, b = journey.nodes["A"], journey.nodes["B"]
+
+    for initiator, peer, options in ((b, a, ()), (a, b, ("--bucket", "0"))):
+        report = journey.ctl(
+            a, "ae", "run", initiator.peer, peer.peer, "0", *options, "--json"
+        )
+        assert (report["initiator"], report["peer"]) == (initiator.name, peer.name)
+        assert report["address"] == peer.peer and report["pid"] == 0
+        assert report["bucket"] == (0 if options else None)
+        assert (report["result"], report["before"], report["after"]) == (
+            "completed",
+            "match",
+            "match",
+        )
+        assert report["pulled"] == report["pushed"] == report["scanned"] == 0
+
+
+@then("targeted anti-entropy rejects identical nodes and reports an unavailable peer")
+def unavailable_explicit_ae(journey: Journey) -> None:
+    a, b = journey.nodes["A"], journey.nodes["B"]
+    result = journey.ctl_result(a, "ae", "run", a.peer, a.peer, "0", "--json")
+    assert result.returncode != 0
+    same = json.loads(result.stderr)
+    assert same["result"] == "failed" and "distinct" in same["error"]
+
+    journey.stop(b)
+    result = journey.ctl_result(a, "ae", "run", a.peer, b.peer, "0", "--json")
+    assert result.returncode != 0
+    report = json.loads(result.stderr)
+    assert report["result"] == "failed" and report["error"]
+    assert report["pulled"] == report["pushed"] == 0
+
+
+def replicates(ring: dict, pid: int) -> bool:
+    return any(first <= pid <= last for first, last in ring["pid_ranges"])
 
 
 @then("pre-join data including transferred partitions is readable through both nodes")
 def transferred(journey: Journey) -> None:
-    ring = journey.inspect(journey.nodes["B"])["ring_position"]
+    ring = journey.status(journey.nodes["B"])["ring"]
     initial = journey.observations["initial-ring"]
-    assert initial["owned_partitions"] == initial["total_partitions"]
+    assert initial["replicated_partitions"] == initial["total_partitions"]
+    shift = ring["total_partitions"].bit_length() - 1
     moved = [
-        key
-        for key in journey.references
-        if owns_partition(ring, partition_id(key, ring["partition_shift"]))
+        key for key in journey.references if replicates(ring, partition_id(key, shift))
     ]
     assert (
         moved
@@ -283,7 +572,7 @@ def persisted_values(journey: Journey) -> None:
     journey.put(a, "deleted", "must not return")
     journey.kv(a, "delete", "deleted")
     journey.check(a, "deleted", None)
-    journey.observations["identity"] = journey.inspect(a)
+    journey.observations["identity"] = journey.status(a)
 
 
 def configure_immediate_handoff(path: Path) -> None:
@@ -303,8 +592,19 @@ def ready_nodes_for_drain(journey: Journey) -> None:
     configure_immediate_handoff(b.config)
     journey.start(b)
     wait_for(lambda: journey.probe(b, "peer"), "B peer endpoint", timeout=30)
-    result = journey.ctl_result(b, "node", "join", b.peer, "--seeds", a.peer)
+    result = journey.ctl_result(
+        b, "node", "join", b.peer, "--seeds", a.peer, "--wait", limit=120
+    )
     assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines() == [
+        f"Join requested · {b.peer}",
+        "  Phase          JOINING",
+        "  Membership     bootstrap completed",
+        "  Replica AE     sync-in in progress",
+        "  Replica AE     sync-in completed · 0B received",
+        "  Phase          READY",
+        "Join completed · B",
+    ]
     converged(journey)
 
 
@@ -313,19 +613,33 @@ def value_before_drain(journey: Journey) -> None:
     journey.put(journey.nodes["B"], "drain-key", "survives")
 
 
-@when("I request the drain of that node")
+@when("I request the drain of that node and follow it until completion")
 def request_drain(journey: Journey) -> None:
     b = journey.nodes["B"]
-    result = journey.ctl_result(b, "node", "drain", b.peer)
+    result = journey.ctl_result(b, "node", "drain", b.peer, "--wait", limit=120)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "Drain operation requested" in result.stdout
+    lines = result.stdout.splitlines()
+    assert lines[:3] == [
+        f"Drain requested · {b.peer}",
+        "  Phase          DRAINING",
+        "  Replica AE     sync-out in progress",
+    ]
+    assert re.fullmatch(
+        r"  Replica AE     sync-out completed · "
+        r"\d+(?:\.\d+)?(?:B|KiB|MiB|GiB|TiB|PiB) sent",
+        lines[3],
+    )
+    assert lines[4:] == [
+        "  Phase          IDLE",
+        "Drain completed · B",
+    ]
 
 
 @then("the drained node becomes idle and the other node retains the value")
 def drain_complete(journey: Journey) -> None:
     a, b = journey.nodes["A"], journey.nodes["B"]
     wait_for(
-        lambda: journey.inspect(b)["self_member"]["phase"] == "IDLE",
+        lambda: journey.status(b)["phase"] == "IDLE",
         "B drain reaches IDLE",
         timeout=120,
     )
@@ -336,7 +650,7 @@ def drain_complete(journey: Journey) -> None:
 @when("I request the only node to drain")
 def request_single_node_drain(journey: Journey) -> None:
     node = journey.nodes["A"]
-    result = journey.ctl_result(node, "node", "drain", node.peer)
+    result = journey.ctl_result(node, "node", "drain", node.peer, "--wait")
     assert result.returncode != 0
     assert "Cannot drain without another node" in result.stderr
 
@@ -358,10 +672,10 @@ def restart(journey: Journey) -> None:
 @then("the node retains its identity, ring tokens, surviving value and deletion")
 def retained(journey: Journey) -> None:
     a = journey.nodes["A"]
-    before, after = journey.observations["identity"], journey.inspect(a)
+    before, after = journey.observations["identity"], journey.status(a)
     assert after["node_id"] == before["node_id"] == "A"
-    assert after["ring_position"] == before["ring_position"]
-    assert after["self_member"]["phase"] == "READY"
+    assert (after["phase"], after["epoch"]) == ("READY", before["epoch"])
+    assert after["ring"] == before["ring"]
     journey.check(a, "survivor", "durable")
     journey.check(a, "deleted", None)
 

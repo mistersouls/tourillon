@@ -90,6 +90,10 @@ async def test_local_store_persists_versions_and_digests(local_storage) -> None:
     assert roots[1] == DigestCell.of(first.key) + DigestCell.of(second.key)
     assert roots[2].empty
     assert [bucket for bucket, _ in await local.list_buckets(1)] == [1, 2]
+    assert [bucket for bucket, _ in await local.list_buckets(1, reverse=True)] == [2, 1]
+    assert [
+        bucket for bucket, _ in await local.list_buckets(1, after=2, reverse=True)
+    ] == [1]
     assert list((await local.buckets_until(1, upto=1)).keys()) == [1]
     assert await local.keys(limit=10) == [first.key, second.key]
     assert await local.keys(start=first.key, limit=10) == [second.key]

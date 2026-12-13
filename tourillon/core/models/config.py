@@ -28,10 +28,17 @@ from tourillon.core.models.validator import (
     quantity_bytes,
     validate_group_size,
     validate_log_level,
-    validate_node_id,
 )
 from tourlib.constant import MAX_QUORUM
-from tourlib.validation import ValidationError, require_mapping, require_str
+from tourlib.validation import (
+    ValidationError,
+    is_integer,
+    require_mapping,
+    require_str,
+    validate_bool,
+    validate_node_id,
+    validate_uint,
+)
 
 
 @dataclass(frozen=True)
@@ -398,20 +405,10 @@ class GossipConfig:
     @classmethod
     def from_document(cls, document: Mapping[str, Any]) -> "GossipConfig":
         max_fan_out = document.get("max_fan_out", 6)
-        if (
-            isinstance(max_fan_out, bool)
-            or not isinstance(max_fan_out, int)
-            or max_fan_out < 1
-        ):
-            raise ValidationError("gossip.max_fan_out must be an integer >= 1")
+        validate_uint(max_fan_out, "gossip.max_fan_out", 1)
 
         hop_limit = document.get("hop_limit", 3)
-        if (
-            isinstance(hop_limit, bool)
-            or not isinstance(hop_limit, int)
-            or hop_limit < 1
-        ):
-            raise ValidationError("gossip.hop_limit must be an integer >= 1")
+        validate_uint(hop_limit, "gossip.hop_limit", 1)
 
         ae_interval = document.get("ae_interval", 30.0)
         if (
@@ -461,12 +458,10 @@ class TransportPoolConfig:
     @classmethod
     def from_document(cls, document: Mapping[str, Any]) -> "TransportPoolConfig":
         min_size = document.get("min_size", 32)
-        if isinstance(min_size, bool) or not isinstance(min_size, int) or min_size < 0:
-            raise ValidationError("transport.pool.min_size must be an integer >= 0")
+        validate_uint(min_size, "transport.pool.min_size")
 
         max_size = document.get("max_size", 256)
-        if isinstance(max_size, bool) or not isinstance(max_size, int) or max_size < 1:
-            raise ValidationError("transport.pool.max_size must be an integer >= 1")
+        validate_uint(max_size, "transport.pool.max_size", 1)
 
         if min_size > max_size:
             raise ValidationError(
@@ -474,12 +469,7 @@ class TransportPoolConfig:
             )
 
         max_overflow = document.get("max_overflow", 8)
-        if (
-            isinstance(max_overflow, bool)
-            or not isinstance(max_overflow, int)
-            or max_overflow < 0
-        ):
-            raise ValidationError("transport.pool.max_overflow must be an integer >= 0")
+        validate_uint(max_overflow, "transport.pool.max_overflow")
 
         idle_ttl = document.get("idle_ttl", 60 * 10)
         if (
@@ -536,17 +526,9 @@ class ReadRepairConfig:
     @classmethod
     def from_document(cls, document: Mapping[str, Any]) -> "ReadRepairConfig":
         enabled = document.get("enabled", True)
-        if not isinstance(enabled, bool):
-            raise ValidationError("placement.read_repair.enabled must be a boolean")
+        validate_bool(enabled, "placement.read_repair.enabled")
         concurrency = document.get("concurrency", 16)
-        if (
-            not isinstance(concurrency, int)
-            or isinstance(concurrency, bool)
-            or concurrency < 1
-        ):
-            raise ValidationError(
-                "placement.read_repair.concurrency must be an integer >= 1"
-            )
+        validate_uint(concurrency, "placement.read_repair.concurrency", 1)
         sample_rate = document.get("sample_rate", 1.0)
         if isinstance(sample_rate, bool) or not isinstance(sample_rate, (int, float)):
             raise ValidationError(
@@ -581,14 +563,7 @@ class RepairConfig:
     @classmethod
     def from_document(cls, document: Mapping[str, Any]) -> "RepairConfig":
         concurrency = document.get("concurrency", 4)
-        if (
-            not isinstance(concurrency, int)
-            or isinstance(concurrency, bool)
-            or concurrency < 1
-        ):
-            raise ValidationError(
-                "placement.repair.concurrency must be an integer >= 1"
-            )
+        validate_uint(concurrency, "placement.repair.concurrency", 1)
         return cls(concurrency=concurrency)
 
 
@@ -669,12 +644,7 @@ class AeConfig:
         minimum: int,
         prefix: str = "placement.antientropy.",
     ) -> int:
-        value = document.get(name, default)
-
-        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-            raise ValidationError(f"{prefix}{name} must be an integer >= {minimum}")
-
-        return value
+        return validate_uint(document.get(name, default), f"{prefix}{name}", minimum)
 
 
 @dataclass(frozen=True)
@@ -698,8 +668,7 @@ class PlacementConfig:
     def from_document(cls, document: Mapping[str, Any]) -> "PlacementConfig":
         replication_factor = document.get("replication_factor", 3)
         if (
-            isinstance(replication_factor, bool)
-            or not isinstance(replication_factor, int)
+            not is_integer(replication_factor)
             or not 1 <= replication_factor <= MAX_QUORUM
         ):
             raise ValidationError(

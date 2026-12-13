@@ -26,13 +26,23 @@ from tourillon.core.gossip.topology import TopologyManager
 from tourillon.core.log import describe, logger
 from tourillon.core.models.config import GossipConfig
 from tourillon.core.models.member import Member, MemberPhase
+from tourillon.core.peer.caller import identify_peer
 from tourillon.core.peer.pool import PeerPool
 from tourillon.core.ports.telemetry import Telemetry
 from tourlib import Serializer, ValidationError
 from tourlib.constant import PROTOCOL_VERSION
 from tourlib.envelope import Envelope
 from tourlib.exceptions import EnvelopeError
+from tourlib.models.members import MEMBERSHIP_SYNC_TIMEOUT, SyncReport
 from tourlib.transport import EnvelopeClient
+from tourlib.validation import (
+    payload_fields,
+    validate_array,
+    validate_bool,
+    validate_node_id,
+    validate_text,
+    validate_uint,
+)
 
 # Failures of one exchange with one peer: a refused or malformed answer, a
 # lost connection or a timeout. They are reported, never propagated.
@@ -77,6 +87,13 @@ class GossipStats:
             "last_stop_failure": self.last_stop_failure,
             "last_stop_failure_at": self.last_stop_failure_at,
         }
+
+
+@dataclass
+class _ExchangeProgress:
+    peer_id: str | None = None
+    local_updates: int = 0
+    peer_updates: int = 0
 
 
 class Gossiper:
@@ -127,6 +144,7 @@ class Gossiper:
         self._ae_task: asyncio.Task | None = None
         self._hot_queue: asyncio.Queue[Member] = asyncio.Queue()
         self._relay_tasks: set[asyncio.Task[None]] = set()
+        self._manual_sync_lock = asyncio.Lock()
         self._update_hot_queue_size_metric()
 
     async def start(self) -> None:
@@ -502,6 +520,74 @@ class Gossiper:
                 )
 
     async def _ae_exchange(self, peer: Member, client: EnvelopeClient) -> None:
+        await self._exchange(peer.node_id, client)
+
+    async def sync_address(self, address: str) -> SyncReport:
+        """Run this node's ordinary anti-entropy exchange against an explicit address."""
+        progress = _ExchangeProgress()
+        verification = "unknown"
+        error = None
+        identified_peer: str | None = None
+
+        async def identify(client_: EnvelopeClient) -> tuple[str, str]:
+            nonlocal identified_peer
+            identified_peer, advertised = await self._identify_peer(client_)
+
+            assert identified_peer is not None
+            return identified_peer, advertised
+
+        try:
+            self._stats.ae_cycles_total += 1
+            self._telemetry.gossip_ae_cycle_total.add()
+
+            if self._manual_sync_lock.locked():
+                raise ValueError("a membership sync is already in progress")
+
+            async with self._manual_sync_lock, asyncio.timeout(MEMBERSHIP_SYNC_TIMEOUT):
+                async with self._peer_pool.lease_address(
+                    address, identify=identify
+                ) as client:
+                    peer_id = await self._exchange(
+                        identified_peer, client, strict=True, progress=progress
+                    )
+                    sender, same = await self._ping(client, strict=True)
+
+                if sender != peer_id:
+                    raise ValueError("peer identity changed during membership sync")
+
+                verification = "matching" if same else "different"
+            exchange = "completed"
+        except (*_PEER_ERRORS, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            error = str(exc) or type(exc).__name__
+            exchange = "incomplete" if progress.peer_id is not None else "failed"
+            verification = "unknown"
+
+        return SyncReport(
+            self._node_id,
+            progress.peer_id,
+            address,
+            exchange,
+            progress.local_updates,
+            progress.peer_updates,
+            verification,
+            error,
+        )
+
+    async def _identify_peer(self, client: EnvelopeClient) -> tuple[str, str]:
+        node_id, address = await identify_peer(client, self._serializer)
+        if node_id == self._node_id:
+            raise ValueError("two distinct peer identities are required")
+
+        return node_id, address
+
+    async def _exchange(
+        self,
+        peer_id: str | None,
+        client: EnvelopeClient,
+        *,
+        strict: bool = False,
+        progress: _ExchangeProgress | None = None,
+    ) -> str:
         fingerprint = await self._topologymgr.member_fingerprint()
         topology = await self._topologymgr.snapshot()
 
@@ -515,63 +601,222 @@ class Gossiper:
         pong = await client.request(ping)
 
         if pong.kind != "gossip.pong":
-            return
+            if strict:
+                raise ValueError(f"unexpected gossip.ping response: {pong.kind}")
+            return peer_id or ""
 
         pong_data: dict[str, Any] = self._serializer.decode(pong.payload)
-        self._stats.last_ae_peer = peer.node_id
+
+        if strict:
+            peer_id = self._validate_sync_pong(pong_data, peer_id)
+
+            if progress is not None:
+                progress.peer_id = peer_id
+
+        if peer_id is None:
+            raise ValueError("gossip peer identity is unknown")
+
+        self._stats.last_ae_peer = peer_id
         self._stats.last_ae_at = self._utc_now()
         self._set_last_ae_metrics()
 
-        same = pong_data.get("same", True)
+        same = pong_data["same"] if strict else pong_data.get("same", True)
 
         logger.debug(
             "gossip.ping result node_id=%s peer=%s same=%s fingerprint=%.8s",
             self._node_id,
-            peer.node_id,
+            peer_id,
             same,
             fingerprint,
         )
 
         if same:
-            return
+            return peer_id
 
         self._stats.ae_diverged += 1
         self._telemetry.gossip_ae_diverged.add()
-        await self._ae_digest_delta(peer, client)
+        await self._ae_digest_delta(peer_id, client, strict=strict, progress=progress)
 
-    async def _ae_digest_delta(self, peer: Member, client: EnvelopeClient) -> None:
-        """
-        Send gossip.digest, merge the received delta, satisfy peer's `wanted`.
+        return peer_id
 
-        After merging every delta page the initiator inspects each `wanted`
-        list returned by the responder and sends a single `gossip.push` back
-        carrying every local Member whose node_id appears there. This closes
-        the convergence loop symmetrically: each side learns whatever the
-        other was missing, in one round-trip per AE cycle.
-        """
+    def _validate_sync_pong(self, data: object, expected: str | None) -> str:
+        fields = payload_fields(data, "sender", "same")
+        sender = validate_node_id(fields["sender"], "sender")
+        validate_bool(fields["same"], "same")
+
+        if sender == self._node_id:
+            raise ValueError("two distinct peer identities are required")
+
+        if expected is not None and sender != expected:
+            raise ValueError("gossip pong sender does not match discovered peer")
+
+        return sender
+
+    async def _ping(
+        self, client: EnvelopeClient, *, strict: bool = False
+    ) -> tuple[str, bool]:
+        topology = await self._topologymgr.snapshot()
+        fingerprint = await self._topologymgr.member_fingerprint()
+        ping = self._build_envelope(
+            "gossip.ping",
+            {
+                "sender": self._node_id,
+                "fingerprint": fingerprint,
+                "count": len(topology.registry),
+            },
+        )
+        response = await client.request(ping)
+
+        if response.kind != "gossip.pong":
+            raise ValueError(f"unexpected gossip.ping response: {response.kind}")
+
+        data = self._serializer.decode(response.payload)
+
+        if strict:
+            fields = payload_fields(data, "sender", "same")
+            sender = validate_node_id(fields["sender"], "sender")
+            same = validate_bool(fields["same"], "same")
+            return sender, same
+
+        return "", bool(data.get("same", True))
+
+    async def _ae_digest_delta(
+        self,
+        peer_id: str,
+        client: EnvelopeClient,
+        *,
+        strict: bool = False,
+        progress: _ExchangeProgress | None = None,
+    ) -> None:
         try:
-            digest = await self._build_digest()
-            wanted: set[str] = set()
-            async for delta in client.stream(digest):
-                if delta.kind == "gossip.error":
-                    await self._handle_ae_error(delta, peer)
-                    return
-                if delta.kind == "gossip.delta":
-                    await self._merge_delta(delta, peer.node_id)
-                    data: dict[str, Any] = self._serializer.decode(delta.payload)
-                    wanted.update(data.get("wanted", []) or [])
-                    if not data.get("has_more", False):
-                        break
-
-            if wanted:
-                await self._satisfy_wanted(peer, client, wanted)
-        except (EnvelopeError, ValidationError) as exc:
+            if strict:
+                await self._sync_digest_delta(peer_id, client, progress)
+            else:
+                await self._periodic_digest_delta(peer_id, client)
+        except (EnvelopeError, ValidationError, ValueError, TypeError, KeyError) as exc:
             logger.warning(
                 "gossip.digest/delta failed node_id=%s peer=%s error=%s",
                 self._node_id,
-                peer.node_id,
+                peer_id,
                 exc,
             )
+            if strict:
+                raise
+
+    async def _sync_digest_delta(
+        self,
+        peer_id: str,
+        client: EnvelopeClient,
+        progress: _ExchangeProgress | None,
+    ) -> None:
+        digest = await self._build_digest()
+        wanted: set[str] = set()
+        cursor = ""
+
+        async for delta in client.stream(digest):
+            has_more, after_id, page_wanted = await self._read_sync_delta(
+                delta, peer_id, cursor
+            )
+            wanted.update(page_wanted)
+
+            accepted = await self._merge_delta(delta, peer_id, strict=True)
+
+            if progress is not None:
+                progress.local_updates += accepted
+
+            if has_more:
+                cursor = after_id
+            else:
+                break
+        else:
+            raise ValueError("gossip digest ended without a final delta")
+
+        accepted = 0
+
+        if wanted:
+            accepted = await self._satisfy_wanted(peer_id, client, wanted, strict=True)
+
+        if progress is not None:
+            progress.peer_updates += accepted
+
+    async def _read_sync_delta(
+        self, delta: Envelope, peer_id: str, cursor: str
+    ) -> tuple[bool, str, set[str]]:
+        if delta.kind == "gossip.error":
+            await self._handle_ae_error(delta, peer_id)
+            raise ValueError(f"peer rejected gossip digest from {peer_id}")
+
+        if delta.kind != "gossip.delta":
+            raise ValueError(f"unexpected gossip.digest response: {delta.kind}")
+
+        data = self._serializer.decode(delta.payload)
+        return self._validate_sync_delta(data, peer_id, cursor)
+
+    def _validate_sync_delta(
+        self, data: object, peer_id: str, cursor: str
+    ) -> tuple[bool, str, set[str]]:
+        if not isinstance(data, dict):
+            raise ValidationError("gossip delta must be a table")
+
+        fields = payload_fields(
+            data, "sender", "members", "has_more", "after_node_id", "wanted"
+        )
+        sender = validate_node_id(fields["sender"], "sender")
+        has_more = validate_bool(fields["has_more"], "has_more")
+        raw_after_id = fields["after_node_id"]
+        after_id = (
+            ""
+            if raw_after_id == "" and not has_more
+            else validate_text(raw_after_id, "after_node_id", nonblank=True)
+        )
+        raw_members = validate_array(fields["members"], "members")
+        raw_wanted = validate_array(fields["wanted"], "wanted")
+
+        if sender != peer_id:
+            raise ValueError("gossip delta sender does not match peer")
+
+        if has_more:
+            if not raw_members:
+                raise ValueError("empty gossip delta has more pages")
+
+            last_row = raw_members[-1]
+
+            if not isinstance(last_row, dict):
+                raise ValidationError("gossip delta member must be a table")
+
+            last_member = Member.from_dict(last_row)
+
+            if after_id != last_member.node_id or after_id <= cursor:
+                raise ValueError("gossip delta cursor did not advance")
+
+        wanted = {validate_node_id(item, "wanted node_id") for item in raw_wanted}
+        return has_more, after_id, wanted
+
+    async def _periodic_digest_delta(
+        self, peer_id: str, client: EnvelopeClient
+    ) -> None:
+        digest = await self._build_digest()
+        wanted: set[str] = set()
+
+        async for delta in client.stream(digest):
+            if delta.kind == "gossip.error":
+                await self._handle_ae_error(delta, peer_id)
+                return
+
+            if delta.kind == "gossip.delta":
+                data = self._serializer.decode(delta.payload)
+
+                if not isinstance(data, dict):
+                    raise ValidationError("gossip delta must be a table")
+
+                await self._merge_delta(delta, peer_id)
+                wanted.update(data.get("wanted", []) or [])
+
+                if not data.get("has_more", False):
+                    break
+
+        if wanted:
+            await self._satisfy_wanted(peer_id, client, wanted)
 
     async def _build_digest(self) -> Envelope:
         topology = await self._topologymgr.snapshot()
@@ -587,13 +832,13 @@ class Gossiper:
         }
         return self._build_envelope("gossip.digest", payload)
 
-    async def _handle_ae_error(self, envelope: Envelope, peer: Member) -> None:
+    async def _handle_ae_error(self, envelope: Envelope, peer_id: str) -> None:
         try:
             data: dict[str, Any] = self._serializer.decode(envelope.payload)
             logger.warning(
                 "Received gossip.error during AE cycle node_id=%s peer=%s error=%s",
                 self._node_id,
-                peer.node_id,
+                peer_id,
                 data.get("error", "unknown error"),
             )
         except Exception as exc:
@@ -601,23 +846,28 @@ class Gossiper:
                 "Received gossip.error during AE cycle node_id=%s peer=%s cid=%.8s "
                 "error='failed to decode payload: %s'",
                 self._node_id,
-                peer.node_id,
+                peer_id,
                 envelope.correlation_id,
                 exc,
             )
 
     async def _satisfy_wanted(
-        self, peer: Member, client: EnvelopeClient, wanted: set[str]
-    ) -> None:
+        self,
+        peer_id: str,
+        client: EnvelopeClient,
+        wanted: set[str],
+        *,
+        strict: bool = False,
+    ) -> int:
         topology = await self._topologymgr.snapshot()
         to_send = [m.to_dict() for m in topology.registry if m.node_id in wanted]
         if not to_send:
             logger.debug(
                 "gossip.satisfy_wanted no members to send node_id=%s peer=%s",
                 self._node_id,
-                peer.node_id,
+                peer_id,
             )
-            return
+            return 0
 
         try:
             payload = {
@@ -627,19 +877,49 @@ class Gossiper:
             }
             envelope = self._build_envelope("gossip.push", payload)
             resp = await client.request(envelope)
+
             if resp.kind == "gossip.push.accept":
                 self._stats.push_sent_total += 1
-        except (EnvelopeError, ValidationError) as exc:
+                if strict:
+                    data = payload_fields(
+                        self._serializer.decode(resp.payload),
+                        "sender",
+                        "accepted",
+                        "ignored",
+                    )
+                    accepted = validate_uint(data["accepted"], "accepted")
+                    ignored = validate_uint(data["ignored"], "ignored")
+
+                    if data["sender"] != peer_id or accepted + ignored != len(to_send):
+                        raise ValueError("invalid gossip push acknowledgement")
+
+                    return accepted
+
+                return 0
+
+            if strict:
+                raise ValueError(f"unexpected gossip.push response: {resp.kind}")
+        except (EnvelopeError, ValidationError, ValueError, TypeError, KeyError) as exc:
             logger.warning(
                 "gossip.satisfy_wanted failed node_id=%s peer=%s error=%s",
                 self._node_id,
-                peer.node_id,
+                peer_id,
                 exc,
             )
+            if strict:
+                raise
 
-    async def _merge_delta(self, delta: Envelope, peer_node_id: str) -> None:
+        return 0
+
+    async def _merge_delta(
+        self, delta: Envelope, peer_node_id: str, *, strict: bool = False
+    ) -> int:
         try:
-            data: dict[str, Any] = self._serializer.decode(delta.payload)
+            data = self._serializer.decode(delta.payload)
+
+            if not isinstance(data, dict):
+                raise ValidationError("gossip delta must be a table")
+
             members: list[Member] = []
             raw_members = data.get("members", [])
             if not isinstance(raw_members, list):
@@ -651,8 +931,12 @@ class Gossiper:
                 member = Member.from_dict(m)
                 members.append(member)
 
-            await self._topologymgr.merge_registry(members)
-        except (EnvelopeError, ValidationError) as exc:
+            return await self._topologymgr.merge_registry(members)
+        except (EnvelopeError, ValidationError, ValueError, TypeError, KeyError) as exc:
             logger.warning(
                 "Failed to merge delta from peer node_id=%s error=%s", peer_node_id, exc
             )
+            if strict:
+                raise
+
+            return 0

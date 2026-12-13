@@ -16,7 +16,6 @@ import asyncio
 import contextlib
 import signal
 import ssl
-from collections.abc import AsyncIterator
 
 from tourillon.core.config import TourillonConfig
 from tourillon.core.gossip.gossiper import GossipStats
@@ -31,14 +30,28 @@ from tourillon.core.ports import Telemetry, TelemetryProvider
 from tourillon.core.ports.storage import StorageProvider
 from tourillon.core.probe.detector import FailureDetectorProvider
 from tourillon.core.services.ae import AeService
+from tourillon.core.services.diagnostic import AeDiagnostics
 from tourillon.core.services.gossip import GossipService
-from tourillon.core.services.inspector import NodeInspector
-from tourillon.core.services.lifecycle import NodeLifecycle
+from tourillon.core.services.lifecycle import MembershipOperation, NodeLifecycle
+from tourillon.core.services.status import NodeStatusReporter
 from tourillon.core.services.storage import StorageService
 from tourillon.core.spaces.hashspace import HashSpace
 from tourillon.core.storage.local import LocalStore
 from tourillon.core.transports.dispatcher import Dispatcher
-from tourlib.models.inspect import NodeInfo, NodeInspectRequest
+from tourlib.models.ae import RunReport, RunRequest
+from tourlib.models.explain import ExplainPreference, ExplainReport, ExplainRequest
+from tourlib.models.members import (
+    NodeListPage,
+    NodeListRequest,
+    SyncReport,
+    SyncRequest,
+    ViewPage,
+    ViewRequest,
+)
+from tourlib.models.node import NodeInfo
+from tourlib.models.status import NodeStatus
+from tourlib.models.version import Address
+from tourlib.models.vnodes import VNodesPage, VNodesRequest
 from tourlib.port import Persistence, Serializer
 
 
@@ -92,13 +105,6 @@ class Manager:
             partitioner=self._partitioner,
             peer_pool=self._peer_pool,
         )
-        self._inspector = NodeInspector(
-            node_id=self._config.node.id,
-            stats=self._gossip_stats,
-            partitioner=self._partitioner,
-            topologymgr=self._topologymgr,
-            peer_pool=self._peer_pool,
-        )
         self._serializer = serializer
         self._lifecycle = NodeLifecycle(
             config=config,
@@ -115,6 +121,17 @@ class Manager:
             local_store=self._local_store,
             telemetry=self._telemetry,
         )
+        self._reporter = NodeStatusReporter(
+            node_id=self._config.node.id,
+            address=config.server_peer.advertise,
+            load_state=self._lifecycle.state,
+            gossiper=self._lifecycle.gossiper,
+            reconciler=self._lifecycle.ae_reconciler,
+            partitioner=self._partitioner,
+            topologymgr=self._topologymgr,
+            replication_factor=config.placement.replication_factor,
+            failure_detector=self._peer_pool.failure_detector,
+        )
         self._gossip = GossipService(
             node_id=self._config.node.id,
             topologymgr=self._topologymgr,
@@ -128,6 +145,13 @@ class Manager:
             caller=Caller(self._peer_pool, serializer),
             clock=self._clock,
             repair_concurrency=config.placement.repair.concurrency,
+        )
+        self._diagnostics = AeDiagnostics(
+            node_id=config.node.id,
+            tracker=self._lifecycle.ae_reconciler.tracker,
+            topology=self._topologymgr,
+            local_store=self._local_store,
+            caller=Caller(self._peer_pool, serializer),
         )
         self._ae = AeService(
             local_store=self._local_store,
@@ -170,6 +194,41 @@ class Manager:
     def ae(self) -> AeService:
         """Get the AE service."""
         return self._ae
+
+    @property
+    def diagnostics(self) -> AeDiagnostics:
+        """Get the read-only AE diagnostics service."""
+        return self._diagnostics
+
+    async def explain(self, request: ExplainRequest) -> ExplainReport:
+        topology = await self._topologymgr.snapshot()
+        if not topology.ring:
+            raise ValueError("Cannot explain placement: the local ring is empty")
+
+        address = Address(namespace=request.namespace, key=request.key)
+        result = await self._placement_strategy.preference_list(
+            address, topology=topology
+        )
+        entries = []
+        for preference in result.preferences:
+            member = topology.registry.get(preference.node_id)
+            assert member is not None
+            detector = self._peer_pool.failure_detector(member.node_id)
+            probe = None
+            if member.node_id != self.node_id:
+                probe = detector.status().name if detector is not None else "UNKNOWN"
+            entries.append(
+                ExplainPreference(
+                    member.node_id, member.peer_address, member.phase.name, probe
+                )
+            )
+
+        return ExplainReport(
+            self.node_id,
+            result.placement.partition.pid,
+            self._placement_strategy.replication_factor,
+            tuple(entries),
+        )
 
     async def start(self, seeds: list[str] | None = None) -> None:
         """Start the Tourillon daemon.
@@ -267,12 +326,29 @@ class Manager:
             with contextlib.suppress(NotImplementedError):
                 loop.add_signal_handler(sig, event.set)
 
-    async def inspect(self, request: NodeInspectRequest) -> AsyncIterator[NodeInfo]:
-        async for info in self._inspector.inspect(request):
-            yield info
+    async def status(self) -> NodeStatus:
+        return await self._reporter.status()
 
-    async def join(self, seeds: list[str] | None = None) -> None:
-        await self._lifecycle.join(seeds=seeds)
+    async def info(self) -> NodeInfo:
+        return await self._reporter.info()
 
-    async def drain(self) -> None:
-        await self._lifecycle.drain()
+    async def list_members(self, request: NodeListRequest) -> NodeListPage:
+        return await self._reporter.list_members(request)
+
+    async def vnodes(self, request: VNodesRequest) -> VNodesPage:
+        return await self._reporter.vnodes(request)
+
+    async def membership_view(self, request: ViewRequest) -> ViewPage:
+        return await self._reporter.membership_view(request)
+
+    async def sync_membership(self, request: SyncRequest) -> SyncReport:
+        return await self._lifecycle.gossiper.sync_address(request.address)
+
+    async def run_ae(self, request: RunRequest) -> RunReport:
+        return await self._lifecycle.ae_reconciler.run_manual(request)
+
+    async def join(self, seeds: list[str] | None = None) -> MembershipOperation:
+        return await self._lifecycle.join(seeds=seeds)
+
+    async def drain(self) -> MembershipOperation:
+        return await self._lifecycle.drain()

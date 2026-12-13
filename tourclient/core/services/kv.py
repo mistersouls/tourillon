@@ -91,22 +91,21 @@ class KvService:
         it instead of writing a new one — retrying is therefore safe.
         """
         request = RepairRequest(token=token, quorum_write=quorum_write)
-        response = await self._transport.request(kind="kv.repair", document=request)
-        if response.kind == "kv.repair.reject":
-            raise self._rejected("kv.repair", response.payload)
-        if response.kind != "kv.repair.accept":
-            raise ResponseError(f"unexpected kv.repair response kind: {response.kind}")
-        document = self._serializer.decode(response.payload)
+        document = await self._request_document(
+            "kv.repair",
+            "kv.repair.accept",
+            request,
+        )
         if not isinstance(document, Mapping):
             raise ResponseError("invalid kv.repair response payload")
         return document
 
-    async def _request_and_decode(
+    async def _request_document(
         self,
         request_kind: str,
         response_kind: str,
-        request: PutRequest | DeleteRequest | GetRequest,
-    ) -> Version | None:
+        request: PutRequest | DeleteRequest | GetRequest | RepairRequest,
+    ) -> Any:
         response = await self._transport.request(kind=request_kind, document=request)
         if response.kind == f"{request_kind}.reject":
             raise self._rejected(request_kind, response.payload)
@@ -114,7 +113,15 @@ class KvService:
             raise ResponseError(
                 f"unexpected {request_kind} response kind: {response.kind}"
             )
-        document = self._serializer.decode(response.payload)
+        return self._serializer.decode(response.payload)
+
+    async def _request_and_decode(
+        self,
+        request_kind: str,
+        response_kind: str,
+        request: PutRequest | DeleteRequest | GetRequest | RepairRequest,
+    ) -> Version | None:
+        document = await self._request_document(request_kind, response_kind, request)
         return self._parse_version(document, request_kind=request_kind)
 
     def _rejected(self, request_kind: str, payload: bytes) -> RequestRejectedError:

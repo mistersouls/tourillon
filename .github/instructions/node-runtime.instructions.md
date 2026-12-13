@@ -19,7 +19,7 @@ tourillon/bootstrap/ composition root — the only place that picks implementati
 ## Composition
 
 `Application` holds adapters and the context; `Manager` constructs and owns the node services:
-`Partitioner` + `HashSpace`, `TopologyManager`, `PeerPool`, `SimplePlacementStrategy`, `StorageService`, `NodeLifecycle`, `NodeInspector`, `GossipService`, `AeReconciler`, `HLCClock`, `FailureDetectorProvider`.
+`Partitioner` + `HashSpace`, `TopologyManager`, `PeerPool`, `SimplePlacementStrategy`, `StorageService`, `NodeLifecycle`, `NodeStatusReporter`, `GossipService`, `AeReconciler`, `HLCClock`, `FailureDetectorProvider`.
 
 Services receive their collaborators by constructor injection. Do not reach for globals or import `get_manager()` from inside `core/` — that helper exists for `bootstrap/handlers/` only.
 

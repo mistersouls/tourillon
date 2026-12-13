@@ -63,6 +63,9 @@ class _FakeEnvelopeClient:
         self.close_calls += 1
         self.is_connected = False
 
+    def set_failure_detector(self, fd: object) -> None:
+        self.fd = fd
+
     @property
     def inactivity_duration(self) -> float:
         return time.monotonic() - self._last_activity
@@ -163,6 +166,247 @@ def _connect_calls(client: _FakeEnvelopeClient) -> int:
 
 def _close_calls(client: _FakeEnvelopeClient) -> int:
     return client.close_calls
+
+
+@pytest.mark.tourillon
+@pytest.mark.parametrize(
+    "known,existing", [(False, False), (False, True), (True, False), (True, True)]
+)
+async def test_address_lease_identifies_and_respects_topology(
+    tls_ctx: ssl.SSLContext,
+    telemetry: Telemetry,
+    fd_provider: FailureDetectorProvider,
+    known: bool,
+    existing: bool,
+) -> None:
+    topology = _TopologyManagerStub()
+    pool = PeerPool(tls_ctx, _as_topologymgr(topology), fd_provider, telemetry)
+    peer_id = "peer-a" if known else "unlisted"
+    discoveries = []
+
+    async def identify(client):
+        discoveries.append(client)
+        return peer_id, client.bind
+
+    try:
+        async with pool.lease_address("discovered:7001", identify=identify) as first:
+            assert first.bind == ("127.0.0.1:4000" if known else "discovered:7001")
+            assert (peer_id in topology.binds) == known
+            assert pool.failure_detector(peer_id) is not None
+
+            if existing:
+                async with pool.lease_address(
+                    "another:7001", identify=identify
+                ) as reused:
+                    assert reused is first
+                    assert not discoveries[-1].is_connected
+
+        async with pool.lease(peer_id) as reused:
+            assert reused is first
+
+        assert discoveries[0].is_connected == (not known)
+    finally:
+        await pool.shutdown()
+
+
+@pytest.mark.tourillon
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_failed_identification_closes_connection_and_releases_capacity(
+    tls_ctx: ssl.SSLContext,
+    telemetry: Telemetry,
+    fd_provider: FailureDetectorProvider,
+    cancel: bool,
+) -> None:
+    pool = PeerPool(
+        tls_ctx,
+        _as_topologymgr(_TopologyManagerStub()),
+        fd_provider,
+        telemetry,
+        max_size=1,
+        max_overflow=0,
+    )
+
+    async def identify(client):
+        if cancel:
+            raise asyncio.CancelledError
+
+        raise ValueError("identification rejected")
+
+    try:
+        with pytest.raises(asyncio.CancelledError if cancel else ValueError):
+            async with pool.lease_address("discovered:7001", identify=identify):
+                pytest.fail("failed identification must not yield")
+
+        assert not _FakeEnvelopeClient.created[0].is_connected
+        async with pool.lease("peer-a"):
+            pass
+    finally:
+        await pool.shutdown()
+
+
+@pytest.mark.tourillon
+async def test_discovery_close_is_bounded_and_releases_reservation(
+    tls_ctx: ssl.SSLContext,
+    telemetry: Telemetry,
+    fd_provider: FailureDetectorProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = PeerPool(
+        tls_ctx,
+        _as_topologymgr(_TopologyManagerStub()),
+        fd_provider,
+        telemetry,
+        max_size=1,
+        max_overflow=0,
+    )
+    monkeypatch.setattr("tourillon.core.peer.pool.CLIENT_CLOSE_TIMEOUT", 0.01)
+    close = _FakeEnvelopeClient.close
+
+    async def blocked_close(client: _FakeEnvelopeClient) -> None:
+        await close(client)
+        if client.bind == "discovered:7001":
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(_FakeEnvelopeClient, "close", blocked_close)
+
+    async def reject(client):
+        raise ValueError("identification rejected")
+
+    try:
+        with pytest.raises(TimeoutError):
+            async with (
+                asyncio.timeout(1),
+                pool.lease_address("discovered:7001", identify=reject),
+            ):
+                pytest.fail("failed identification must not yield")
+
+        async with pool.lease("peer-a"):
+            pass
+    finally:
+        await pool.shutdown()
+
+
+@pytest.mark.tourillon
+async def test_discovery_reserves_capacity_before_connecting(
+    tls_ctx: ssl.SSLContext,
+    telemetry: Telemetry,
+    fd_provider: FailureDetectorProvider,
+) -> None:
+    pool = PeerPool(
+        tls_ctx,
+        _as_topologymgr(_TopologyManagerStub()),
+        fd_provider,
+        telemetry,
+        max_size=1,
+        max_overflow=0,
+    )
+
+    async def identify(client):
+        with pytest.raises(TimeoutError, match="saturated"):
+            await pool.acquire("peer-a")
+
+        assert len(_FakeEnvelopeClient.created) == 1
+        return "unlisted", client.bind
+
+    try:
+        async with pool.lease_address("discovered:7001", identify=identify):
+            pass
+    finally:
+        await pool.shutdown()
+
+
+@pytest.mark.tourillon
+async def test_shutdown_waits_for_discovery_and_prevents_adoption(
+    tls_ctx: ssl.SSLContext,
+    telemetry: Telemetry,
+    fd_provider: FailureDetectorProvider,
+) -> None:
+    pool = PeerPool(
+        tls_ctx, _as_topologymgr(_TopologyManagerStub()), fd_provider, telemetry
+    )
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def identify(client):
+        entered.set()
+        await finish.wait()
+        return "unlisted", client.bind
+
+    async def discover():
+        async with pool.lease_address("discovered:7001", identify=identify):
+            pytest.fail("shut down pool must not yield")
+
+    discovery = asyncio.create_task(discover())
+    await entered.wait()
+    shutdown = asyncio.create_task(pool.shutdown())
+    asyncio.get_running_loop().call_soon(finish.set)
+
+    try:
+        with pytest.raises(RuntimeError, match="shut down"):
+            await discovery
+
+        await shutdown
+        assert not _FakeEnvelopeClient.created[0].is_connected
+    finally:
+        finish.set()
+        await asyncio.gather(discovery, shutdown, return_exceptions=True)
+
+
+@pytest.mark.tourillon
+async def test_address_discovery_refreshes_existing_topology_connection(
+    tls_ctx: ssl.SSLContext,
+    telemetry: Telemetry,
+    fd_provider: FailureDetectorProvider,
+) -> None:
+    topology = _TopologyManagerStub()
+    pool = PeerPool(tls_ctx, _as_topologymgr(topology), fd_provider, telemetry)
+
+    async def identify(client):
+        topology.binds["peer-a"] = "canonical:7001"
+        return "peer-a", "ignored:7001"
+
+    try:
+        async with (
+            pool.lease("peer-a") as old,
+            pool.lease_address("discovered:7001", identify=identify) as new,
+        ):
+            assert new is not old
+            assert new.bind == "canonical:7001"
+            assert old.is_connected
+
+        assert not old.is_connected
+    finally:
+        await pool.shutdown()
+
+
+@pytest.mark.tourillon
+@pytest.mark.parametrize("invalid", [("", "peer:7001"), ("peer", "invalid")])
+async def test_invalid_discovered_identity_releases_reservation(
+    tls_ctx: ssl.SSLContext,
+    telemetry: Telemetry,
+    fd_provider: FailureDetectorProvider,
+    invalid: tuple[str, str],
+) -> None:
+    pool = PeerPool(
+        tls_ctx,
+        _as_topologymgr(_TopologyManagerStub()),
+        fd_provider,
+        telemetry,
+        max_size=1,
+        max_overflow=0,
+    )
+
+    async def identify(client):
+        return invalid
+
+    try:
+        with pytest.raises(ValueError):
+            async with pool.lease_address("discovered:7001", identify=identify):
+                pytest.fail("invalid identity must not yield")
+
+        async with pool.lease("peer-a"):
+            pass
+    finally:
+        await pool.shutdown()
 
 
 @pytest.mark.tourillon

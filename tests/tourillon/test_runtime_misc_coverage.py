@@ -21,6 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.helpers.status import make_node_status
 from tests.tourillon.test_lifecycle import _build_config, _DocumentStatePersistence
 from tourillon.core.gossip.bootstrapper import GossipBootstrapper
 from tourillon.core.gossip.topology import TopologyManager
@@ -37,7 +38,6 @@ from tourillon.core.transports.client import PeerClient
 from tourillon.core.transports.dispatcher import Dispatcher
 from tourlib.adapter import MsgPackSerializer
 from tourlib.envelope import build_envelope
-from tourlib.models.inspect import DEFAULT_INSPECT_LIMIT, NodeInspectRequest
 from tourlib.models.ts import HLCTimestamp
 from tourlib.models.version import Address
 
@@ -372,7 +372,7 @@ async def test_simple_placement_strategy_builds_preference_list_and_handoffs() -
 
 @pytest.mark.tourillon
 @pytest.mark.asyncio
-async def test_manager_start_stop_inspect_join_and_serve_forever(
+async def test_manager_start_stop_status_join_and_serve_forever(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     storage = _Storage()
@@ -394,14 +394,14 @@ async def test_manager_start_stop_inspect_join_and_serve_forever(
     async def fake_shutdown() -> None:
         stopped.append("pool")
 
-    async def fake_inspect(request):
-        yield {"request": request.limit}
+    async def fake_status():
+        return make_node_status(node_id="manager-node")
 
     manager._lifecycle.start = fake_start  # type: ignore[method-assign]  # noqa: SLF001
     manager._lifecycle.stop = fake_stop  # type: ignore[method-assign]  # noqa: SLF001
     manager._lifecycle.join = fake_join  # type: ignore[method-assign]  # noqa: SLF001
     manager._peer_pool.shutdown = fake_shutdown  # type: ignore[method-assign]  # noqa: SLF001
-    manager._inspector.inspect = fake_inspect  # type: ignore[method-assign]  # noqa: SLF001
+    manager._reporter.status = fake_status  # type: ignore[method-assign]  # noqa: SLF001
     manager._clock.restore = lambda wall_ms, counter: restored.append((wall_ms, counter))  # type: ignore[method-assign]  # noqa: SLF001
 
     assert manager.node_id == "manager-node"
@@ -415,8 +415,8 @@ async def test_manager_start_stop_inspect_join_and_serve_forever(
     assert restored == [(12, 3)]
     assert started == [["seed:9000"]]
 
-    infos = [info async for info in manager.inspect(NodeInspectRequest())]
-    assert infos == [{"request": DEFAULT_INSPECT_LIMIT}]
+    report = await manager.status()
+    assert report.node_id == "manager-node"
 
     await manager.join(seeds=["seed:9000"])
     assert joins == [["seed:9000"]]

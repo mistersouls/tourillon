@@ -103,7 +103,10 @@ Therefore:
 7. **Never commit secrets, certificates or key material.** `.certs/`, `.config/`, `.data/` are git-ignored; keep generated material there or in `tmp_path`.
 8. **Do not change `uv.lock` by hand.** It is committed deliberately for reproducible builds.
 9. **Add tests for both success and failure paths** whenever you change runtime behaviour.
-10. **No backward compatibility yet.** Tourillon has no public release (versions are `0.1.0.devN`). Wire formats, storage layouts and config may change freely: do not add compatibility shims, lenient decoding of missing fields, or migration code for older nodes or data.
+10. **No backward compatibility yet.** Tourillon is in development with no public release (versions are `0.1.0.devN`) and stays so until the maintainers announce an alpha. Wire formats, storage layouts, config, CLI commands and client APIs may change freely; only clean code is wanted:
+    - no compatibility shims, lenient decoding of missing fields, or migration code for older nodes or data;
+    - no deprecated aliases, renamed-but-kept kinds, legacy CLI commands or options, or dual code paths;
+    - when a feature replaces another, delete the old one outright — handler, kind, wire model, client service, CLI command, tests and docs.
 
 ---
 
@@ -180,8 +183,10 @@ Rules:
 3. the client service in `tourclient/core/services/`,
 4. the registry entry in `tourclient/core/services/registry.py` (including `supported_endpoints`).
 
-Current endpoint matrix: `probe` → client+peer, `kv` → client+peer, `node` → peer, `inspect` → peer.
-Purely internal kinds (`gossip.*`, `replication.*`, `ae.*`) intentionally have **no** client service.
+Current endpoint matrix: `probe` → client+peer, `kv` → client+peer, `node` → peer, `status` → peer.
+Purely internal kinds (`gossip.*`, `replication.*`, and AE synchronization
+operations) intentionally have **no** client service. Operator-facing AE
+diagnostics (`aediag.*`) use the peer-only `ae` service.
 
 ### Storage
 
@@ -231,6 +236,7 @@ Both CLIs use **cyclopts** (not click/typer/argparse).
 **While changing code**
 
 - Keep changes surgical. Do not reformat, re-sort imports, or "tidy" files you were not asked to change.
+- Reuse shared validation primitives from `tourlib/validation.py`. When moving a check, preserve its accepted inputs, check order, exception type and message; keep domain-specific rules in the model.
 - Respect the layering: `core` → ports only; `infra`/`adapter` → implementations; `bootstrap` → wiring.
 - Keep functions under complexity 8 and keep the license header intact.
 - Keep code visually readable: separate logical steps in functions with blank

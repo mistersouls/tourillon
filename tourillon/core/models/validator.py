@@ -14,11 +14,7 @@
 
 import re
 
-from tourlib.constant import MAX_NODE_ID_LEN_BYTES
-from tourlib.validation import (
-    ValidationError,
-    validate_node_id_size,
-)
+from tourlib.exceptions import ValidationError
 
 _ALLOWED_LOG_LEVELS = frozenset(
     {"CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG", "NOTSET"}
@@ -71,15 +67,3 @@ def quantity_bytes(value: str, field_name: str) -> int:
     unit = match.group("unit") or "B"
     multiplier = dict(_BINARY_SIZE_UNITS).get(unit, 1)
     return amount * multiplier
-
-
-def validate_node_id(value: str, field_name: str) -> str:
-    if not isinstance(value, str) or not value:
-        raise ValidationError(f"{field_name} must be a non-empty string")
-    try:
-        validate_node_id_size(value)
-    except ValueError as exc:
-        raise ValidationError(
-            f"{field_name} must be <= {MAX_NODE_ID_LEN_BYTES} bytes (utf-8)"
-        ) from exc
-    return value

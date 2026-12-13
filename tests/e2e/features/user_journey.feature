@@ -14,6 +14,8 @@ Feature: Operate a real Tourillon database through its command-line tools
     And reference data written before any other node joins
     When I configure and start node B and request that it join node A
     Then both nodes converge to the same stable ready membership
+    And I can page through both members from the observer of my choice
+    And comparing the two peer addresses reports matching membership
     And pre-join data including transferred partitions is readable through both nodes
     When I write through B, update through A and delete through B
     Then both nodes return the exact surviving values and no deleted value
@@ -32,10 +34,56 @@ Feature: Operate a real Tourillon database through its command-line tools
     When I stop and restart the node using the same configuration and storage
     Then the node retains its identity, ring tokens, surviving value and deletion
 
+  Scenario: Inspect empty partition roots through the operator commands
+    Given an authorized single-node database
+    When I list and inspect partition zero through the observer
+    Then the partition list includes empty partition zero
+    And the partition detail reports its single replica as not comparable
+
+  Scenario: Explain a key without reading or writing it
+    Given an authorized single-node database
+    When I explain a typed key through the observer peer address
+    Then the placement identifies the observer and partition
+
+  Scenario: Inspect complete ring tokens through the observer
+    Given an authorized single-node database
+    When I list the first two virtual nodes through the observer
+    Then the token column shows both complete tokens in ring order
+
+  Scenario: Compare two independent membership views without changing either
+    Given an authorized single-node database
+    When I start a second node without joining the first
+    Then comparing their peer addresses pages through their distinct members
+    And comparison with a stopped observer reports an incomplete result
+
+  Scenario: Synchronize membership between two explicit peer addresses
+    Given an authorized single-node database
+    When I start a second node without joining the first
+    Then I can synchronize their membership from either explicit address
+
+  Scenario: Run targeted replica anti-entropy between explicit peer addresses
+    Given an authorized single-node database
+    When I configure and start node B and request that it join node A
+    Then both nodes converge to the same stable ready membership
+    And I can reconcile a partition and a bucket from either explicit address
+    And targeted anti-entropy rejects identical nodes and reports an unavailable peer
+
+  Scenario: Inspect bucket cells through the operator commands
+    Given an authorized single-node database
+    When I list and inspect an empty bucket through the observer
+    Then the bucket list reports no observed buckets
+    And the bucket detail reports its single replica as absent
+
+  Scenario: Inspect versions through the operator commands
+    Given an authorized single-node database
+    When I list and inspect an absent version through the observer
+    Then the version list reports no observed versions
+    And the version detail reports no matching versions
+
   Scenario: Drain a node after joining a cluster
     Given two ready nodes configured for immediate handoff
     And a value written through the node to drain
-    When I request the drain of that node
+    When I request the drain of that node and follow it until completion
     Then the drained node becomes idle and the other node retains the value
 
   Scenario: Reject draining the only node

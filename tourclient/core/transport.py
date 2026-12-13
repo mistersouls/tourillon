@@ -15,17 +15,19 @@
 import asyncio
 import logging
 import ssl
-from typing import Any
+from collections.abc import AsyncGenerator
+from typing import Any, cast
 from uuid import uuid4
 
 from tourlib import Serializer
 from tourlib.constant import (
     ENVELOPE_CONNECTION_TIMEOUT,
+    ENVELOPE_RESPONSE_TIMEOUT,
     MAX_USER_ENVELOPE_PAYLOAD,
     PROTOCOL_VERSION,
 )
 from tourlib.envelope import Envelope
-from tourlib.exceptions import ProtocolError
+from tourlib.exceptions import ProtocolError, ResponseTimeoutError
 from tourlib.transport import EnvelopeClient
 
 
@@ -60,15 +62,24 @@ class Transport:
     async def close(self) -> None:
         await self._client.close()
 
-    async def request(self, kind: str, document: Any) -> Envelope:
+    @property
+    def is_connected(self) -> bool:
+        return self._client.is_connected
+
+    @property
+    def inactivity_duration(self) -> float:
+        return self._client.inactivity_duration
+
+    def _rpc_envelope(self, kind: str, document: Any) -> Envelope:
         payload = self._serializer.encode(document)
+
         if len(payload) > self._max_payload:
             raise ProtocolError(
                 "Payload size exceeds max payload "
                 f"({len(payload)} > {self._max_payload})"
             )
 
-        envelope = Envelope(
+        return Envelope(
             proto_version=self._proto_version,
             schema_id=self._serializer.schema_id,
             mode=Envelope.MODE_RPC,
@@ -76,4 +87,33 @@ class Transport:
             kind=kind,
             payload=payload,
         )
-        return await self._client.request(envelope)
+
+    def stream(
+        self,
+        kind: str,
+        document: Any,
+        timeout: float = ENVELOPE_RESPONSE_TIMEOUT,
+    ) -> AsyncGenerator[Envelope]:
+        """Send one RPC on iteration; closing this generator unregisters only its ID."""
+        envelope = self._rpc_envelope(kind, document)
+        return cast(AsyncGenerator[Envelope], self._client.stream(envelope, timeout))
+
+    async def request(
+        self,
+        kind: str,
+        document: Any,
+        timeout: float = ENVELOPE_RESPONSE_TIMEOUT,
+    ) -> Envelope:
+        envelope = self._rpc_envelope(kind, document)
+
+        try:
+            return await self._client.request(envelope, timeout=timeout)
+        except (
+            TimeoutError,
+            ConnectionError,
+            OSError,
+            ResponseTimeoutError,
+            asyncio.CancelledError,
+        ):
+            await self.close()
+            raise

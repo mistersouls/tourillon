@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from tourillon.core.ae.goal import Goal, GoalKind
 from tourillon.core.ae.obligations import ObligationQueue
 from tourillon.core.ae.reconciler import AeReconciler, Unit
 from tourillon.core.config import StorageConfig
@@ -55,6 +56,8 @@ from tourillon.core.telemetry import build_noop_telemetry
 from tourillon.infra.storage.lmdb_storage import LmdbStorageProvider
 from tourlib.adapter import MsgPackSerializer
 from tourlib.envelope import replay_envelope
+from tourlib.models.ae import RunRequest
+from tourlib.models.node import NodeInfo
 from tourlib.models.ts import HLCTimestamp
 from tourlib.models.version import Address
 
@@ -77,6 +80,15 @@ class _Peer:
 
     async def request(self, request):
         body = self.serializer.decode(request.payload)
+        if request.kind == "node.info":
+            node_id = self.service._tracker.view.node_id
+            response = NodeInfo(node_id, f"{node_id}:9000", "READY", 1)
+            return replay_envelope(
+                kind="node.info.accept",
+                request=request,
+                payload=self.serializer.encode(response.to_dict()),
+            )
+
         try:
             model = _REQUESTS[request.kind].from_dict(body)
             response = await getattr(self.service, request.kind.split(".")[1])(model)
@@ -94,13 +106,24 @@ class _Peer:
 class _Pool:
     def __init__(self) -> None:
         self.peers: dict[str, _Peer] = {}
+        self.lease_calls = 0
+        self.address_calls = 0
 
     def failure_detector(self, peer: str):
         return None
 
     @asynccontextmanager
     async def lease(self, peer: str):
+        self.lease_calls += 1
         yield self.peers[peer]
+
+    @asynccontextmanager
+    async def lease_address(self, address: str, *, identify):
+        self.address_calls += 1
+        peer = self.peers[address.split(":")[0]]
+        node_id, _ = await identify(peer)
+        assert node_id == address.split(":")[0]
+        yield peer
 
 
 def _record(key: bytes, wall_ms: int) -> Record:
@@ -199,6 +222,343 @@ async def test_reconciler_exchanges_missing_versions_in_both_directions(peers) -
     assert (await left.roots([1])) == (await right.roots([1]))
 
 
+@pytest.mark.parametrize("bucket", [None, 1])
+async def test_manual_run_targets_explicit_peer_and_scope(peers, bucket) -> None:
+    left, reconciler, _, _ = peers["node-a"]
+    right, _, _, _ = peers["node-b"]
+    first, second, outside = (
+        _record(b"left", 16),
+        _record(b"right", 17),
+        _record(b"outside", 32),
+    )
+    await left.put(first)
+    await right.put(second)
+    await right.put(outside)
+    pool = reconciler._pool
+
+    report = await reconciler.run_manual(RunRequest("node-b:9000", 1, bucket))
+
+    assert report.result == "completed" and report.error is None
+    assert (report.initiator, report.peer) == ("node-a", "node-b")
+    assert (report.before, report.after) == ("different", "match")
+    assert report.pulled == (2 if bucket is None else 1)
+    assert report.pushed == 1
+    assert report.pulled_bytes > 0 and report.pushed_bytes == first.size()
+    assert report.scanned > 0 and report.elapsed_seconds >= 0
+    assert pool.address_calls == 1 and pool.lease_calls == 0
+    records, _ = await left.read_records([first.key, second.key, outside.key], 10000)
+    assert records == ([first, second, outside] if bucket is None else [first, second])
+
+    repeat = await reconciler.run_manual(RunRequest("node-b:9000", 1, bucket))
+    assert (repeat.before, repeat.after, repeat.result) == (
+        "match",
+        "match",
+        "completed",
+    )
+    assert repeat.pulled == repeat.pushed == repeat.scanned == 0
+
+
+async def test_manual_run_rejects_same_node_and_non_replica(peers) -> None:
+    _, reconciler, _, _ = peers["node-a"]
+    same = await reconciler.run_manual(RunRequest("node-a:9000", 1))
+    assert same.result == "failed" and "distinct" in same.error
+
+    view = reconciler.tracker.view
+    from dataclasses import replace
+
+    reconciler.tracker._view = replace(
+        view, replicas=(("node-a",),) * len(view.replicas)
+    )
+    report = await reconciler.run_manual(RunRequest("node-b:9000", 1))
+    assert report.result == "failed"
+    assert "expected replicas: node-a (node-a:9000)" in report.error
+    assert report.pulled == report.pushed == 0
+
+
+async def test_manual_run_refuses_unknown_partition_and_closed_admission(peers) -> None:
+    _, reconciler, _, _ = peers["node-a"]
+    report = await reconciler.run_manual(RunRequest("node-b:9000", 16))
+    assert report.result == "failed" and "unknown partition" in report.error
+    assert reconciler._pool.address_calls == 0
+    reconciler.gate.clear()
+    report = await reconciler.run_manual(RunRequest("node-b:9000", 1))
+    assert report.result == "failed" and "not serving" in report.error
+
+
+async def test_manual_run_rejects_bucket_outside_timestamp_range(peers) -> None:
+    _, reconciler, _, _ = peers["node-a"]
+
+    report = await reconciler.run_manual(RunRequest("node-b:9000", 1, (1 << 64) - 1))
+
+    assert report.result == "failed" and "timestamp range" in report.error
+    assert reconciler._pool.address_calls == 0
+
+
+async def test_manual_run_does_not_repair_versions_beyond_cutoff(peers) -> None:
+    import time
+
+    left, reconciler, _, _ = peers["node-a"]
+    right, _, _, _ = peers["node-b"]
+    future = _record(b"future", time.time_ns() // 1_000_000 + 10000)
+    await right.put(future)
+
+    report = await reconciler.run_manual(RunRequest("node-b:9000", 1))
+
+    assert report.result == "incomplete"
+    assert report.after == "different" and report.error
+    assert report.pulled == 0
+    assert (await left.read_records([future.key], 10000))[0] == []
+
+
+async def test_manual_run_preserves_confirmed_counts_when_budget_is_spent(
+    peers,
+) -> None:
+    from dataclasses import replace
+
+    left, reconciler, _, _ = peers["node-a"]
+    right, _, _, _ = peers["node-b"]
+    await left.put(_record(b"outgoing", 16))
+    await right.put(_record(b"incoming", 17))
+    runner = reconciler._manual
+    runner._config = replace(runner._config, max_repairs_per_cycle=1)
+
+    report = await reconciler.run_manual(RunRequest("node-b:9000", 1))
+
+    assert report.result == "incomplete" and "repairs" in report.error
+    assert report.pulled + report.pushed == 1
+
+
+async def test_manual_run_checks_peer_retention_before_transfer(peers) -> None:
+    left, reconciler, _, _ = peers["node-a"]
+    right, _, _, _ = peers["node-b"]
+    right._retention_versions = 3
+    await left.put(_record(b"outgoing", 16))
+
+    report = await reconciler.run_manual(RunRequest("node-b:9000", 1))
+
+    assert report.result == "failed" and "retention" in report.error
+    assert report.pulled == report.pushed == 0
+
+
+async def test_manual_run_reports_lost_ack_without_claiming_remote_application(
+    peers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    left, reconciler, _, _ = peers["node-a"]
+    right, _, _, _ = peers["node-b"]
+    record = _record(b"outgoing", 16)
+    await left.put(record)
+    peer = reconciler._pool.peers["node-b"]
+    request = peer.request
+
+    async def lose_ack(envelope):
+        response = await request(envelope)
+        if envelope.kind == "ae.push":
+            raise ConnectionError("push acknowledgement lost")
+
+        return response
+
+    monkeypatch.setattr(peer, "request", lose_ack)
+    report = await reconciler.run_manual(RunRequest("node-b:9000", 1))
+
+    assert report.result == "incomplete" and "acknowledgement lost" in report.error
+    assert report.pushed == report.pushed_bytes == 0
+    assert (await right.read_records([record.key], 10000))[0] == [record]
+
+
+async def test_manual_run_view_mismatch_fails_before_transfers(
+    peers,
+) -> None:
+    from dataclasses import replace
+
+    left, reconciler, _, _ = peers["node-a"]
+    _, remote, _, _ = peers["node-b"]
+    view = remote.tracker.view
+    remote.tracker._view = replace(view, replicas=(("node-b",),) * len(view.replicas))
+    await left.put(_record(b"outgoing", 16))
+
+    report = await reconciler.run_manual(RunRequest("node-b:9000", 1))
+
+    assert report.result == "failed" and "replica views differ" in report.error
+    assert report.pulled == report.pushed == 0
+
+
+@pytest.mark.parametrize("invalid", ["mode", "payload"])
+async def test_manual_run_rejects_invalid_peer_response(
+    peers,
+    monkeypatch: pytest.MonkeyPatch,
+    invalid: str,
+) -> None:
+    from dataclasses import replace
+
+    _, reconciler, _, _ = peers["node-a"]
+    peer = reconciler._pool.peers["node-b"]
+    original = peer.request
+
+    async def malformed(request):
+        response = await original(request)
+        if request.kind == "ae.roots":
+            if invalid == "mode":
+                return replace(response, mode=1)
+
+            return replace(response, payload=peer.serializer.encode([]))
+
+        return response
+
+    monkeypatch.setattr(peer, "request", malformed)
+    report = await reconciler.run_manual(RunRequest("node-b:9000", 1))
+
+    assert report.result == "failed" and invalid in report.error
+    assert report.pulled == report.pushed == 0
+
+
+async def test_manual_run_concurrency_is_bounded_and_cancellation_releases_slot(
+    peers,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    _, reconciler, _, _ = peers["node-a"]
+    runner = reconciler._manual
+    runner._config = replace(runner._config, concurrency=1)
+    entered, finish = asyncio.Event(), asyncio.Event()
+    peer = reconciler._pool.peers["node-b"]
+    original = peer.request
+
+    async def blocked(request):
+        if request.kind == "node.info":
+            entered.set()
+            await finish.wait()
+
+        return await original(request)
+
+    monkeypatch.setattr(peer, "request", blocked)
+    request = RunRequest("node-b:9000", 1)
+    task = asyncio.create_task(reconciler.run_manual(request))
+    await entered.wait()
+
+    try:
+        report = await reconciler.run_manual(request)
+        assert report.result == "failed" and "capacity exceeded" in report.error
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        finish.set()
+        assert (await reconciler.run_manual(request)).result == "completed"
+    finally:
+        finish.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_manual_run_timeout_is_reported_and_not_retried(
+    peers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, reconciler, _, _ = peers["node-a"]
+    peer = reconciler._pool.peers["node-b"]
+    monkeypatch.setattr("tourillon.core.ae.manual.AE_RUN_TIMEOUT", 0.01)
+
+    async def unavailable(request):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(peer, "request", unavailable)
+    report = await reconciler.run_manual(RunRequest("node-b:9000", 1))
+    assert report.result == "failed" and report.error
+    assert reconciler._pool.address_calls == 1
+
+
+async def test_manual_run_invalidated_view_cannot_report_completion(
+    peers, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, reconciler, _, _ = peers["node-a"]
+    peer = reconciler._pool.peers["node-b"]
+    request = peer.request
+
+    async def invalidate(envelope):
+        response = await request(envelope)
+        if envelope.kind == "ae.roots":
+            reconciler.tracker.stale_signal().set()
+
+        return response
+
+    monkeypatch.setattr(peer, "request", invalidate)
+    report = await reconciler.run_manual(RunRequest("node-b:9000", 1))
+    assert report.result == "incomplete" and report.after == "unknown"
+    assert report.error
+
+
+@pytest.mark.parametrize(
+    ("kind", "counted"),
+    [
+        ("sync_in", "incoming"),
+        ("sync_out", "outgoing"),
+        ("sweep", None),
+        ("handoff", None),
+    ],
+)
+async def test_goal_counts_only_transfers_serving_its_kind(
+    peers, kind: GoalKind, counted: str | None
+) -> None:
+    local, reconciler, _, _ = peers["node-a"]
+    remote, _, _, _ = peers["node-b"]
+    records = {
+        "incoming": _record(b"incoming", 32),
+        "outgoing": _record(b"outgoing", 48),
+    }
+    await remote.put(records["incoming"])
+    await local.put(records["outgoing"])
+    view = await reconciler.tracker.wait_ready()
+    goal = Goal(kind)
+    sync = reconciler._session("node-b", view, asyncio.Event(), 10_000, goal)
+
+    await sync.sync_pid(1)
+
+    expected = 0 if counted is None else records[counted].size()
+    keys = [record.key for record in records.values()]
+    both = (list(records.values()), 2)
+
+    assert goal.kind == kind
+    assert goal.snapshot().bytes_transferred == expected
+    assert await local.read_records(keys, 10000) == both
+    assert await remote.read_records(keys, 10000) == both
+
+
+async def test_reconciler_status_reports_exchanges_and_admission(peers) -> None:
+    left, reconciler, _, _ = peers["node-a"]
+    right, _, _, _ = peers["node-b"]
+    first, second = _record(b"left", 16), _record(b"right", 32)
+    await left.put(first)
+    await right.put(second)
+
+    view = await reconciler.tracker.wait_ready()
+    await reconciler.run_unit(Unit("node-b", (1,)), view, asyncio.Event())
+    status = reconciler.status()
+
+    assert (status.delivery_running, status.sweep_running) == (False, False)
+    assert (status.view_available, status.admission_open) == (True, True)
+    assert (status.sessions, status.diverged) == (1, 1)
+    assert (status.pulled_versions, status.pushed_versions) == (1, 1)
+    assert status.pulled_bytes == second.size()
+    assert status.pushed_bytes == first.size()
+    assert (status.queued, status.in_flight) == (0, 0)
+    assert status.last_failure is None
+
+
+async def test_reconciler_status_reports_closed_admission_and_last_failure(
+    peers,
+) -> None:
+    _, reconciler, _, _ = peers["node-a"]
+    reconciler.gate.clear()
+    await reconciler.tracker.stop()
+    reconciler._stats.failed(RuntimeError("peer unreachable"))  # noqa: SLF001
+
+    status = reconciler.status()
+
+    assert (status.view_available, status.admission_open) == (False, False)
+    assert status.last_failure is not None
+    assert "peer unreachable" in status.last_failure.message
+
+
 async def test_reconciler_converges_after_puts_beyond_retention(peers) -> None:
     left, reconciler, _, _ = peers["node-a"]
     right, _, _, _ = peers["node-b"]
@@ -245,7 +605,9 @@ async def test_sync_pid_accepts_cutoff_in_first_bucket(peers) -> None:
     left, reconciler, _, _ = peers["node-a"]
     await left.put(_record(b"recent", 16))
     view = await reconciler.tracker.wait_ready()
-    sync = reconciler._session("node-b", view, asyncio.Event(), cutoff_ms=0)
+    sync = reconciler._session(
+        "node-b", view, asyncio.Event(), cutoff_ms=0, goal=Goal("sweep")
+    )
 
     await sync.sync_pid(1)
 
@@ -272,9 +634,24 @@ async def test_sync_in_waits_for_and_copies_source_versions(peers) -> None:
     record = _record(b"source", 16)
     await source.put(record)
 
-    await asyncio.wait_for(reconciler.sync_in(), timeout=3)
+    goal = Goal("sync_in")
+    await asyncio.wait_for(reconciler.sync(goal), timeout=3)
 
+    assert goal.snapshot().bytes_transferred == record.size()
     assert await destination.read_records([record.key], 10000) == ([record], 1)
+
+
+@pytest.mark.parametrize("kind", ["sweep", "handoff"])
+async def test_sync_rejects_goals_the_reconciler_schedules_itself(
+    peers, kind: GoalKind
+) -> None:
+    _, reconciler, _, _ = peers["node-b"]
+    goal = Goal(kind)
+
+    with pytest.raises(ValueError, match=f"ae.sync cannot serve a {kind} goal"):
+        await asyncio.wait_for(reconciler.sync(goal), timeout=1)
+
+    assert goal.snapshot().bytes_transferred == 0
 
 
 @pytest.mark.parametrize("serving", [True, False])
@@ -416,13 +793,15 @@ async def test_pull_rejects_foreign_record_without_applying_it(peers) -> None:
     assert destination.foreign(foreign)
     await source.put(foreign)
     view = await reconciler.tracker.wait_ready()
-    sync = reconciler._session("node-a", view, asyncio.Event(), cutoff_ms=0)
+    goal = Goal("sync_in")
+    sync = reconciler._session("node-a", view, asyncio.Event(), 0, goal)
     scope = Scope((1,), view.hash((1,)), destination.retention_versions)
 
     with pytest.raises(ValueError, match="wrong partition"):
         await sync._pull(scope, [foreign.key])
 
     assert await destination.read_records([foreign.key], 10000) == ([], 1)
+    assert goal.snapshot().bytes_transferred == 0
 
 
 @pytest.mark.parametrize("invalid", ["non_owned", "unrequested", "duplicate", "count"])
@@ -451,13 +830,15 @@ async def test_pull_rejects_malformed_fetch_response(
 
     monkeypatch.setattr(peer, "request", malformed)
     view = await reconciler.tracker.wait_ready()
-    sync = reconciler._session("node-a", view, asyncio.Event(), cutoff_ms=0)
+    goal = Goal("sync_in")
+    sync = reconciler._session("node-a", view, asyncio.Event(), 0, goal)
     scope = Scope((1,), view.hash((1,)), destination.retention_versions)
 
     with pytest.raises(ValueError):
         await sync._pull(scope, [record.key])
 
     assert await destination.read_records([record.key], 10000) == ([], 1)
+    assert goal.snapshot().bytes_transferred == 0
 
 
 async def test_push_rejects_mismatched_retention_policy(peers, caplog) -> None:
@@ -487,6 +868,39 @@ async def test_push_with_matching_retention_logs_no_mismatch(peers, caplog) -> N
 def test_scope_round_trips_retention_versions() -> None:
     scope = Scope((1, 2), bytes(16), 3)
     assert Scope.from_dict(scope.to_dict()) == scope
+
+
+def test_ae_keys_request_round_trips_without_owned_filter() -> None:
+    scope = Scope((1,), bytes(16), 2)
+    start = Key(Pid(1), Address(b"ns", b"a"), HLCTimestamp(1, 0, "node"))
+    stop = Key(Pid(1), Address(b"ns", b"b"), HLCTimestamp(2, 0, "node"))
+    request = KeysRequest(scope, start, stop, 10)
+    document = request.to_dict()
+
+    assert "owned_only" not in document
+    assert KeysRequest.from_dict(document) == request
+
+
+@pytest.mark.parametrize(
+    ("document", "message"),
+    [
+        ({"pids": (0,)}, "pids must be a list"),
+        ({"pids": [True]}, "pids must be a non-empty list of integers >= 0"),
+        (
+            {"pids": [0], "retention_versions": 0},
+            "retention_versions must be an integer >= 1",
+        ),
+        ({"pids": [0], "retention_versions": 65}, "retention_versions must be <= 64"),
+    ],
+)
+def test_scope_reports_first_invalid_field_before_reading_view(
+    document: dict[str, object], message: str
+) -> None:
+    with pytest.raises(ValueError) as exc:
+        Scope.from_dict(document)
+
+    assert type(exc.value) is ValueError
+    assert str(exc.value) == message
 
 
 @pytest.mark.parametrize("versions", [0, 65, True, None])

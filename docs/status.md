@@ -11,7 +11,7 @@ public stability guarantee. Do not use it for critical or irreplaceable data.
 - Distribute and replicate data across nodes using hash-based placement.
 - Request numeric read and write quorums for individual operations.
 - Authenticate client and peer connections with mandatory mTLS.
-- Inspect nodes and use join synchronization and replica anti-entropy.
+- Report node status and use join synchronization and replica anti-entropy.
 - Deliver hinted handoff and background read repair through the same
   anti-entropy convergence path used for join, drain, and periodic repair.
 - Resume an under-replicated write explicitly through `kv.repair`.

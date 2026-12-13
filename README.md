@@ -108,14 +108,17 @@ as well. Do not publish them or share them as ordinary logs or support files.
 ## Check a node
 
 With the node from the walkthrough running, check its client connection and
-inspect its state:
+report its state:
 
 ```sh
 tourctl probe ping client --tourconf ./tourconf.toml
-tourctl node inspect 127.0.0.1:7001 --tourconf ./tourconf.toml
+tourctl node status 127.0.0.1:7001 --tourconf ./tourconf.toml
+tourctl node list 127.0.0.1:7001 --tourconf ./tourconf.toml
 ```
 
-Inspection connects to the node's peer address. Run `tourctl node --help` to
+Both commands under `node` require the observer's peer address. `node list`
+shows the members known to that observer.
+Run `tourctl node --help` to
 see node commands and `tourctl --help` for data commands.
 
 ## Before using Tourillon

@@ -14,6 +14,7 @@
 
 import ssl
 from dataclasses import dataclass
+from typing import NoReturn
 
 from tourclient.exception import UnknownServiceError
 from tourlib import ValidationError
@@ -50,12 +51,12 @@ PROBE_ERROR_PROFILE = ErrorProfile(
     invalid_response="Tourillon node returned an invalid probe response",
 )
 
-INSPECT_ERROR_PROFILE = ErrorProfile(
-    action_failed="Node inspect failed",
-    tls_failed="TLS setup or handshake failed during node inspect",
-    refused="Tourillon node refused the inspect connection",
-    unreachable="Unable to reach the Tourillon node for inspect",
-    invalid_response="Tourillon node returned an invalid inspect response",
+STATUS_ERROR_PROFILE = ErrorProfile(
+    action_failed="Node status failed",
+    tls_failed="TLS setup or handshake failed during node status",
+    refused="Tourillon node refused the status connection",
+    unreachable="Unable to reach the Tourillon node for status",
+    invalid_response="Tourillon node returned an invalid status response",
 )
 
 KV_ERROR_PROFILE = ErrorProfile(
@@ -81,6 +82,10 @@ NODE_DRAIN_ERROR_PROFILE = ErrorProfile(
     unreachable="Unable to reach the Tourillon node for drain",
     invalid_response="Tourillon node returned an invalid drain response",
 )
+
+
+def raise_user_error(message: str) -> NoReturn:
+    raise SystemExit(message)
 
 
 def _config_error_message(exc: Exception, context_name: str | None) -> str | None:

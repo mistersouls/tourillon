@@ -39,12 +39,29 @@ class TourClient:
         serializer: Serializer,
         persistence: Persistence,
         endpoint: Literal["client", "peer"] = "client",
+        context_name: str | None = None,
     ) -> None:
         self._transport = transport
         self._serializer = serializer
         self._persistence = persistence
         self._endpoint = endpoint
+        self._context_name = context_name
         self._services_cache: dict[str, ServiceType] = {}
+
+    @property
+    def context_name(self) -> str | None:
+        return self._context_name
+
+    @property
+    def is_connected(self) -> bool:
+        return self._transport.is_connected
+
+    @property
+    def inactivity_duration(self) -> float:
+        return self._transport.inactivity_duration
+
+    async def close(self) -> None:
+        await self._transport.close()
 
     def __getattr__(self, name: str) -> ServiceType:
         """Dynamically instantiate and cache services.
@@ -97,6 +114,7 @@ async def client(
     bind: str | None = None,
     serializer: Serializer | None = None,
     persistence: Persistence | None = None,
+    connect_on_enter: bool = True,
 ) -> AsyncGenerator[ServiceType | TourClient]:
     """Establish a client session with Tourillon.
 
@@ -109,6 +127,8 @@ async def client(
         bind: Optional explicit `host:port` override for the selected endpoint.
         serializer: Serializer instance, or None for MsgPackSerializer.
         persistence: Persistence backend, or None for TomlPersistence.
+        connect_on_enter: Connect before yielding. Set False to create a
+            long-lived client that connects on its first request.
 
     Yields:
         ServiceType instance (ProbeService, TourClient, etc.).
@@ -140,7 +160,9 @@ async def client(
     )
 
     try:
-        await transport.connect()
+        if connect_on_enter:
+            await transport.connect()
+
         if service:
             yield get_service(
                 service, endpoint, transport=transport, serializer=serializer
@@ -151,6 +173,7 @@ async def client(
                 serializer=serializer,
                 persistence=persistence,
                 endpoint=endpoint,
+                context_name=context_name,
             )
     finally:
         await transport.close()

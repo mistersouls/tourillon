@@ -17,7 +17,39 @@ from typing import Annotated
 from cyclopts import Parameter
 
 from tourctl.bootstrap.usecases.common import GlobalOptions
-from tourctl.core.kv import TypeName, kv_delete, kv_get, kv_put, kv_repair
+from tourctl.core.kv import TypeName, kv_delete, kv_explain, kv_get, kv_put, kv_repair
+
+
+async def explain(
+    address: str,
+    key: str,
+    namespace: Annotated[str, Parameter(name=("--namespace", "-n"))] = "default",
+    key_type: TypeName = "str",
+    namespace_type: TypeName = "auto",
+    json: bool = False,
+    opts: GlobalOptions | None = None,
+) -> str:
+    """Explain key placement using the local view of an observer node.
+
+    :param address: Observer node peer address.
+    :param key: Key to locate.
+    :param namespace: Namespace containing the key.
+    :param key_type: Key input type.
+    :param namespace_type: Namespace input type.
+    :param json: Emit JSON instead of a table.
+    :param opts: Shared client options.
+    """
+    opts = opts or GlobalOptions()
+    return await kv_explain(
+        address=address,
+        key=key,
+        namespace=namespace,
+        key_type=key_type,
+        namespace_type=namespace_type,
+        as_json=json,
+        tourconf=opts.tourconf,
+        context_name=opts.context,
+    )
 
 
 async def put(
@@ -30,8 +62,8 @@ async def put(
     quorum_write: Annotated[int, Parameter(name=("--quorum-write", "-w"))] = 1,
     json: bool = False,
     opts: GlobalOptions | None = None,
-) -> None:
-    """Write a key/value pair and print the resulting Version."""
+) -> str:
+    """Write a key/value pair and return the resulting Version."""
     opts = opts or GlobalOptions()
     resp = await kv_put(
         key=key,
@@ -45,7 +77,7 @@ async def put(
         tourconf=opts.tourconf,
         context_name=opts.context,
     )
-    print(resp)
+    return resp
 
 
 async def get(
@@ -56,8 +88,8 @@ async def get(
     quorum_read: Annotated[int, Parameter(name=("--quorum-read", "-r"))] = 1,
     json: bool = False,
     opts: GlobalOptions | None = None,
-) -> None:
-    """Read a key and print the latest Version, if any."""
+) -> str:
+    """Read a key and return the latest Version, if any."""
     opts = opts or GlobalOptions()
     resp = await kv_get(
         key=key,
@@ -69,7 +101,7 @@ async def get(
         tourconf=opts.tourconf,
         context_name=opts.context,
     )
-    print(resp)
+    return resp
 
 
 async def delete(
@@ -80,8 +112,8 @@ async def delete(
     quorum_write: Annotated[int, Parameter(name=("--quorum-write", "-w"))] = 1,
     json: bool = False,
     opts: GlobalOptions | None = None,
-) -> None:
-    """Delete a key and print the resulting tombstone Version."""
+) -> str:
+    """Delete a key and return the resulting tombstone Version."""
     opts = opts or GlobalOptions()
     resp = await kv_delete(
         key=key,
@@ -93,7 +125,7 @@ async def delete(
         tourconf=opts.tourconf,
         context_name=opts.context,
     )
-    print(resp)
+    return resp
 
 
 async def repair(
@@ -101,7 +133,7 @@ async def repair(
     quorum_write: Annotated[int, Parameter(name=("--quorum-write", "-w"))] = 1,
     json: bool = False,
     opts: GlobalOptions | None = None,
-) -> None:
+) -> str:
     """Resume an under-replicated write from the handle its failure returned."""
     opts = opts or GlobalOptions()
     resp = await kv_repair(
@@ -111,4 +143,4 @@ async def repair(
         tourconf=opts.tourconf,
         context_name=opts.context,
     )
-    print(resp)
+    return resp

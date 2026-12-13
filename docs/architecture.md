@@ -54,7 +54,7 @@ Shutdown is ordered: `NodeLifecycle.stop()` (client server → join and drain ta
 
 | Server | Bind | Dispatcher | Traffic |
 | --- | --- | --- | --- |
-| Peer | `servers.peer.bind` | `peer_dispatcher()` | `gossip.*`, `replication.*`, `ae.*`, `node.*`, `probe.*`, `inspect` |
+| Peer | `servers.peer.bind` | `peer_dispatcher()` | `gossip.*`, `replication.*`, `ae.*`, `aediag.*`, `kvdiag.*`, `node.*`, `probe.*` |
 | Client | `servers.client.bind` | `client_dispatcher()` | `kv.*`, `probe.*` |
 
 The peer server starts first; the client server only opens once the node has joined and reached `READY`, so clients are never routed to a node that cannot serve them.
@@ -77,7 +77,7 @@ The peer server starts first; the client server only opens once the node has joi
 | `NodeLifecycle` | Startup, join, drain, anti-entropy, servers, shutdown |
 | `GossipService` / `Gossiper` | Membership dissemination and anti-entropy |
 | `AeReconciler` / `AeService` | Replica convergence and peer-facing anti-entropy operations |
-| `NodeInspector` | Paginated introspection for `node.inspect` |
+| `NodeStatusReporter` | Single-node report for `node.status`: identity from the persisted node state, replicated partitions from the local replica view, gossip and replica anti-entropy counters |
 | `HLCClock` | Hybrid logical clock, restored from storage at boot |
 | `FailureDetectorProvider` | Per-peer phi-accrual detectors |
 
@@ -112,6 +112,9 @@ Eligibility and roles:
 - The topology ring includes `JOINING`, `READY`, `PAUSED` and `DRAINING` members. Normal placement excludes `JOINING`, while AE tracks joining and draining members to determine sources and targets.
 - Each preference entry is annotated as readable, writable, or needing **handoff**, based on the member phase plus the local failure detector.
 - Failure detection is **local and advisory**. Two nodes may legitimately disagree about a peer's liveness; the protocol must tolerate it.
+- `kvdiag.explain` reports placement from the receiving peer endpoint's local
+  topology snapshot without accessing stored values. It reports an incomplete
+  list against the replication factor and rejects an empty ring.
 
 ---
 
@@ -215,6 +218,11 @@ of that peer share the resulting connection; shutdown waits for in-flight
 connections. Address refresh also connects outside the lock and keeps the
 previous client alive until its leases end. Some connection cleanup paths still
 perform I/O under the pool-wide lock.
+`lease_address(address, identify=callback)` reserves capacity before opening
+a discovery connection. The required callback returns `(node_id, address)`;
+the pool then reuses an existing peer or adopts the connection, with topology
+addresses taking precedence. Identification never publishes a topology member.
+Failures and cancellation close discovery and release its reservation.
 
 Invariants:
 
@@ -243,11 +251,62 @@ before becoming `READY`; drain waits for `sync_out` before publishing `IDLE`.
 Push rejects an entire batch if a record is not an owned version or its
 address hashes outside the scoped partition. Pull likewise refuses foreign
 records rather than applying them.
-`tourctl node drain <peer-address>` requests an asynchronous drain over the
-peer endpoint. Acceptance confirms only that the operation was started; use
-`node inspect` to observe the eventual `IDLE` phase. A node rejects a drain
+
+The peer-only `ae` service exposes read-only operator diagnostics through
+`aediag.partitions` and `aediag.buckets` for lists, and `aediag.partition`
+and `aediag.bucket` for individual details.
+The observer uses its local replica view and the existing `ae.roots` exchange
+to report partition roots; it does not alter reconciliation or repair state.
+`tourctl ae run ADDRESS1 ADDRESS2 PID [--bucket BUCKET]` asks the first node
+to run one bidirectional, bounded replica session. It identifies the second
+through `node.info` inside `PeerPool.lease_address` and holds that lease for
+the exchange. Both identities must be distinct replicas of the partition;
+ordinary view and retention checks still apply. Manual sessions use fresh
+checkpoints, configured repair/scan budgets and a 120-second deadline, without
+sweep backoff or automatic retry. Final digest verification includes versions
+newer than the transfer cutoff. Reports distinguish completion, partial work
+and failure, preserving acknowledged application and record-byte counts.
+`tourctl ae partitions` follows returned cursors until its result limit, the
+end of the range or its 60-second client-side scan budget.
+`tourctl ae partition` requests one partition directly and returns a detail
+response rather than a one-entry page.
+`tourctl node join <peer-address>` and `tourctl node drain <peer-address>` use
+peer RPC. Without `--wait`, acceptance confirms only that the operation was
+started. With `--wait`, a single RPC streams acceptance, observed milestones
+and an explicit completion or failure. Silent heartbeat frames keep the stream
+alive between observations; during join/drain anti-entropy, transfer frames
+report operation-scoped received/sent bytes, time since synchronization began and prolonged periods
+without new transferred data. The terminal refreshes one status line every
+heartbeat interval; redirected output keeps each update as a flushed line.
+Transfer totals are observed bytes, not a completion percentage or an estimate
+of remaining work. Disconnecting or pressing Ctrl+C stops observation,
+not the operation: the client reports an unknown result and never resubmits it.
+Use `node status <peer-address>` to check
+the node's present state; it is not a record of the operation's outcome. A node rejects a drain
 unless it is `READY`, no join or drain is in progress, and another node is on
 the ring. Failed handoff leaves the node `DRAINING`.
+
+`MembershipOperation` owns the observation queue, independently of the peer
+connection. Lifecycle code receives that operation directly, including when
+resuming a persisted join or drain at startup. It hands the reconciler a single
+`Goal` (kind `sync_in` for join, `sync_out` for drain) through `sync(goal)`; the
+goal's kind selects the direction. The goal is shared by that operation's AE
+sessions and retries, never the background sweep counters: sessions record only
+received bytes for `sync_in` and delivered bytes for `sync_out`. AE updates this
+object without calling back into the lifecycle or knowing about terminal output.
+
+The node protocol carries typed events, not display labels. Request payloads
+require explicit `wait` and, for join, `seeds` fields. Acceptance and completion
+carry `node_id`; progress carries a `NodeStage` and, on sync completion, the
+operation's total transferred bytes; transfer carries `direction`,
+`bytes_transferred`, `elapsed_seconds` and `idle_seconds`. Rejection and failure
+carry a message. Old payload shapes are rejected rather than decoded leniently.
+`NodeService.join(JoinRequest(...))` and `NodeService.drain(DrainRequest(...))`
+each return an async event stream, ending at acceptance when `wait=False`.
+Admission rejection raises `RequestRejectedError`; post-admission failure is
+an explicit event. The client checks response ordering, node identity and
+operation-specific stages/directions. CLI rendering consumes that stream and
+marks live updates explicitly; terminal code does not infer them from their text.
 
 The reconciler reloads and delivers persisted obligations through a bounded
 `ObligationQueue`. Read repair and new handoff writes submit obligations after
@@ -327,12 +386,33 @@ Handlers are async generators registered once per kind on the peer or client dis
 | --- | --- | --- |
 | `probe` | client, peer | `probe.ping` → `probe.pong` |
 | `kv` | client, peer | `kv.put` / `kv.get` / `kv.delete` / `kv.repair` |
-| `node` | peer | `node.join` |
-| `inspect` | peer | `node.inspect` → paginated `node.info` |
+| `node` | peer | `node.info` (identity and phase of the connected node); `node.list` (one membership page); `node.join`, `node.drain` (RPC event streams ending at admission or completion); `kvdiag.explain` (local placement inspection) |
+| `membership` | peer | `membership.vnodes` (sorted ring tokens and primary PID ranges); `membership.view` (bounded member page); `membership.sync` (bounded two-way gossip exchange with an explicit target address) |
+| `status` | peer | `node.status` → `node.status.accept` (one report for the target node) |
+| `ae` | peer | `aediag.partitions`, `aediag.partition`, `aediag.buckets`, `aediag.bucket` |
 
-`gossip.*`, `replication.*` and `ae.*` are internal to the cluster and deliberately have no client service.
+`gossip.*`, `replication.*` and AE synchronization operations are internal to
+the cluster and deliberately have no client service.
 
-`tourctl` builds on those services with cyclopts commands (`probe ping`, `node inspect`, `node join`, `node drain`, `put`, `get`, `delete`, `repair`). Commands stay thin; rendering and error mapping live in `tourctl/core/`, which translates configuration, TLS/connectivity and protocol failures into actionable `SystemExit` messages instead of tracebacks.
+`tourctl` builds on those services with cyclopts commands (`probe ping`, `node info`, `node status`, `node join`, `node drain`, `put`, `get`, `delete`, `repair`, `explain`). Running it without a command in a terminal opens an interactive console. `/put`, `/get`, `/delete` and `/repair` reuse a client session, report the responding node id, and reconnect without replaying a failed request. `/node info`, `/node join`, `/node drain`, `/node status` and `/explain` require an explicit peer address. They open a separate peer connection on demand, reuse it for that address, and close it before switching targets. They do not require a healthy KV connection. In-session prompt history supports arrow navigation and Ctrl+R search, while Tab completes slash commands and `/help` topics. Script commands keep their one-command session. Commands stay thin; rendering and error mapping live in `tourctl/core/`, which translates configuration, TLS/connectivity and protocol failures into actionable `SystemExit` messages instead of tracebacks.
+If several completions match, Tab inserts only their common prefix and shows the choices. Type another letter to narrow the list, or select with the arrow keys and accept with Tab. A completed command gets a trailing space if it takes an argument; `/exit`, `/quit` and completed `/help` topics do not.
+`/node list ADDRESS` requires the observer's peer address on every page. It pages that observer's membership registry by node ID without contacting members or walking the ring.
+`/membership diff ADDRESS1 ADDRESS2` reads one local registry window per peer.
+Each reports its first omitted ID; only IDs below both boundaries can be
+compared. The resume cursor identifies the next member and field for the
+same two observers. The token comparison uses a digest of sorted 128-bit
+tokens, not the membership fingerprint (which covers only IDs and epochs).
+Neither local probes nor replica data enter the comparison.
+`/membership sync ADDRESS1 ADDRESS2` sends the request to the first node, which
+uses `PeerPool.lease_address` and a `node.info` identification callback to contact
+the second within pool limits, then runs the same ping/digest/
+delta/push cycle as periodic anti-entropy, targeted at that address rather than
+a randomly selected known member. The periodic peer selection is unchanged.
+The final ping verifies the membership fingerprint (node IDs and epochs), not
+every propagated field; `/membership diff` compares the complete exposed view.
+Counts cover only updates accepted locally or acknowledged by the peer.
+
+Interactive and one-shot commands put one blank line before and after a text result displayed in a terminal. Successful KV headings are green and bold, field labels are bold, and errors are red; keys and values remain plain. The interactive prompt also highlights the context and node ID in cyan and uncertain writes in yellow. Set `NO_COLOR` to disable colors and bold without changing terminal spacing. JSON (including `probe ping`) and output redirected to a file or pipe have no added styles or blank lines.
 With automatic type inference, `1` and `0` are integers, `true` and `false`
 are booleans, and `yes` and `on` remain strings. Explicit boolean type accepts
 the additional boolean aliases; use explicit string type when an address

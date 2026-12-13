@@ -31,7 +31,7 @@ class PeerClient(EnvelopeClient):
         self,
         bind: str,
         tls_ctx: ssl.SSLContext,
-        fd: PeerFailureDetector,
+        fd: PeerFailureDetector | None,
         logger: logging.Logger | None = None,
         *,
         context: Callable[[], bytes] | None = None,
@@ -40,13 +40,17 @@ class PeerClient(EnvelopeClient):
         self._fd = fd
         self._phi_task: asyncio.Task[None] | None = None
 
+    def set_failure_detector(self, fd: PeerFailureDetector) -> None:
+        self._fd = fd
+
     async def request(
         self, envelope: Envelope, timeout: float = ENVELOPE_RESPONSE_TIMEOUT
     ) -> Envelope:
         try:
             return await super().request(envelope, timeout)
         except PeerFailure as exc:
-            await self._fd.run(self)
+            if self._fd is not None:
+                await self._fd.run(self)
             raise exc
 
     async def stream(
@@ -56,5 +60,6 @@ class PeerClient(EnvelopeClient):
             async for response in super().stream(envelope, timeout):
                 yield response
         except PeerFailure as exc:
-            await self._fd.run(self)
+            if self._fd is not None:
+                await self._fd.run(self)
             raise exc

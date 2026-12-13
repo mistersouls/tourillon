@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from random import Random
+
 import pytest
 
 from tourillon.core.partition.partitioner import Partitioner
@@ -30,6 +32,27 @@ def _expand_arc(arc: tuple[int, int] | None, total: int) -> set[int]:
     if start < end:
         return set(range(start + 1, end + 1))
     return set(range(start + 1, total)) | set(range(0, end + 1))
+
+
+@pytest.mark.tourillon
+def test_paged_primary_ranges_match_successor_for_each_partition() -> None:
+    partitioner = Partitioner(pshift=4, gshift=2, hashspace=HashSpace(bits=8))
+    rng = Random(23)
+
+    for n in range(1, 28):
+        ring = Ring(
+            [VNode(token, str(i)) for i, token in enumerate(rng.sample(range(256), n))]
+        )
+        rows = [
+            item
+            for start in range(0, n, 3)
+            for item in partitioner.ranges_for(ring, start=start, stop=start + 3)
+        ]
+
+        assert [row.owner for row in rows] == list(ring)
+        for pid in range(partitioner.total_partitions):
+            owners = [row.owner for row in rows if pid in _expand_arc(row.arc, 16)]
+            assert owners == [ring.successor(partitioner.partition_for(pid).end)]
 
 
 @pytest.mark.tourillon

@@ -12,9 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from tourclient.core.services.inspect import InspectService
+from tourclient.core.services.ae import AeService
 from tourclient.core.services.kv import KvService
+from tourclient.core.services.membership import MembershipService
 from tourclient.core.services.probe import ProbeService
+from tourclient.core.services.status import StatusService
 from tourclient.core.transport import Transport
 
-__all__ = ["Transport", "ProbeService", "InspectService", "KvService"]
+__all__ = [
+    "Transport",
+    "ProbeService",
+    "StatusService",
+    "KvService",
+    "MembershipService",
+    "AeService",
+]

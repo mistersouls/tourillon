@@ -15,15 +15,21 @@
 import base64
 import json
 import textwrap
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, NoReturn
+from typing import Any, Literal
 
 from tourclient import KvService, client
+from tourclient.core.services.node import NodeService
 from tourclient.exception import RequestRejectedError, UnknownServiceError
-from tourctl.core.error import KV_ERROR_PROFILE, handle_error
+from tourctl.core.error import KV_ERROR_PROFILE, handle_error, raise_user_error
+from tourctl.core.peer import peer_service
+from tourctl.core.render import render_json, render_table
 from tourlib.adapter import MsgPackSerializer
+from tourlib.exceptions import EnvelopeError
 from tourlib.models.version import Version
 
 TypeName = Literal["auto", "str", "int", "float", "bool", "json", "bytes"]
@@ -31,17 +37,51 @@ TypeName = Literal["auto", "str", "int", "float", "bool", "json", "bytes"]
 _BOOL_TRUE = {"1", "true", "yes", "on"}
 _BOOL_FALSE = {"0", "false", "no", "off"}
 _PRETTY_WIDTH = 96
-_LABEL_WIDTH = 13
 _WIRE_SERIALIZER = MsgPackSerializer()
+LABEL_WIDTH = 17
+_ACTIVE_KV_SERVICE: ContextVar[KvService | None] = ContextVar(
+    "tourctl_active_kv_service", default=None
+)
+_INTERACTIVE_MODE: ContextVar[bool] = ContextVar(
+    "tourctl_interactive_mode", default=False
+)
 
 
-def _raise_user_error(message: str) -> NoReturn:
-    raise SystemExit(message)
+@contextmanager
+def use_kv_service(service: KvService) -> Iterator[None]:
+    service_token = _ACTIVE_KV_SERVICE.set(service)
+    interactive_token = _INTERACTIVE_MODE.set(True)
+
+    try:
+        yield
+    finally:
+        _INTERACTIVE_MODE.reset(interactive_token)
+        _ACTIVE_KV_SERVICE.reset(service_token)
+
+
+@asynccontextmanager
+async def _kv_service(
+    tourconf: str | Path | None,
+    context_name: str | None,
+) -> AsyncIterator[KvService]:
+    active_service = _ACTIVE_KV_SERVICE.get()
+    if active_service is not None:
+        yield active_service
+        return
+
+    async with client(
+        "kv",
+        endpoint="client",
+        tourconf=tourconf,
+        context_name=context_name,
+    ) as service:
+        if not isinstance(service, KvService):
+            raise UnknownServiceError("Unknown service: kv")
+
+        yield service
 
 
 def _kv_error_message(exc: Exception, context_name: str | None) -> str:
-    if isinstance(exc, UnknownServiceError):
-        return str(exc)
     message = handle_error(exc, context_name, KV_ERROR_PROFILE)
     return f"{message}{_resume_hint(exc)}"
 
@@ -58,7 +98,12 @@ def _resume_hint(exc: Exception) -> str:
     token = exc.details.get("token")
     if not isinstance(token, str) or not token:
         return ""
-    return f"\nThe version is written but under-replicated. Resume it with:\n  tourctl repair {token}"
+
+    command = "/repair" if _INTERACTIVE_MODE.get() else "tourctl repair"
+    return (
+        "\nThe version is written but under-replicated. Resume it with:\n"
+        f"  {command} {token}"
+    )
 
 
 def _parse_bool(value: str) -> bool:
@@ -202,16 +247,16 @@ def _stringify_pretty_value(value: Any) -> str:
         return value
     if isinstance(value, (int, float, bool)) or value is None:
         return str(value)
-    return json.dumps(_json_safe(value), ensure_ascii=False, indent=2, sort_keys=True)
+    return render_json(_json_safe(value))
 
 
 def _format_labeled_block(label: str, value: Any) -> str:
     payload = _stringify_pretty_value(value)
     lines = payload.splitlines() or [""]
 
-    first = f"{label:<{_LABEL_WIDTH}}{lines[0]}"
+    first = f"  {label:<{LABEL_WIDTH}}{lines[0]}"
     if len(lines) > 1:
-        rest = [" " * _LABEL_WIDTH + line for line in lines[1:]]
+        rest = [" " * (LABEL_WIDTH + 2) + line for line in lines[1:]]
         return "\n".join([first, *rest])
 
     if len(first) <= _PRETTY_WIDTH:
@@ -219,47 +264,65 @@ def _format_labeled_block(label: str, value: Any) -> str:
 
     wrapped = textwrap.wrap(
         lines[0],
-        width=max(20, _PRETTY_WIDTH - _LABEL_WIDTH),
+        width=max(20, _PRETTY_WIDTH - LABEL_WIDTH - 2),
         break_long_words=False,
         break_on_hyphens=False,
     )
-    out = [f"{label:<{_LABEL_WIDTH}}{wrapped[0]}"]
-    out.extend(" " * _LABEL_WIDTH + part for part in wrapped[1:])
+    out = [f"  {label:<{LABEL_WIDTH}}{wrapped[0]}"]
+    out.extend(" " * (LABEL_WIDTH + 2) + part for part in wrapped[1:])
     return "\n".join(out)
 
 
 def _format_hlc_wall_clock(wall_ms: Any) -> str | None:
-    if not isinstance(wall_ms, int):
+    if isinstance(wall_ms, bool) or not isinstance(wall_ms, int):
         return None
-    dt = datetime.fromtimestamp(wall_ms / 1000, tz=UTC)
+    try:
+        dt = datetime.fromtimestamp(wall_ms / 1000, tz=UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+
     return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _render_metadata_lines(meta: Any) -> list[str]:
+def _version_metadata(
+    meta: Any,
+) -> tuple[str | None, str | None, int | None]:
     if not isinstance(meta, Mapping):
-        return []
+        return None, None, None
 
     ts = meta.get("ts")
     quorum_write = meta.get("quorum_write")
-    if not isinstance(ts, Mapping) or quorum_write is None:
-        return []
+    if isinstance(quorum_write, bool) or not isinstance(quorum_write, int):
+        quorum_write = None
 
-    wall_clock = _format_hlc_wall_clock(ts.get("wall_ms"))
+    if not isinstance(ts, Mapping):
+        return None, None, quorum_write
+
+    wall_ms = ts.get("wall_ms")
+    wall_clock = _format_hlc_wall_clock(wall_ms)
     counter = ts.get("counter")
     node_id = ts.get("node_id")
-    if wall_clock is None or counter is None or node_id is None:
-        return []
+    if (
+        wall_clock is None
+        or isinstance(counter, bool)
+        or not isinstance(counter, int)
+        or not isinstance(node_id, str)
+        or not node_id
+    ):
+        return None, None, quorum_write
 
-    return [
-        "Metadata",
-        f"    HLC:         {wall_clock}  (wall clock)",
-        f"                 counter={counter}",
-        f"                 node_id={node_id}",
-        f"    Quorum W:    {quorum_write}",
-    ]
+    version = f"{wall_ms}:{counter}:{node_id}"
+
+    return version, wall_clock, quorum_write
 
 
-def _render_pretty(value: Any) -> str:
+def _format_record(
+    value: Any,
+    *,
+    title: str,
+    quorum_label: str,
+    quorum: int,
+) -> str:
     if value is None:
         return "Not found."
 
@@ -270,25 +333,25 @@ def _render_pretty(value: Any) -> str:
     if not isinstance(address, Mapping):
         return _format_labeled_block("Value:", value)
 
-    key = address.get("key")
-    namespace = address.get("namespace")
-    payload = value.get("data")
-    metadata_lines = _render_metadata_lines(value.get("meta"))
-
-    lines = [
-        _format_labeled_block("Key:", key),
-        _format_labeled_block("Namespace:", namespace),
-        _format_labeled_block("Value:", payload),
+    version, wall_clock, version_quorum = _version_metadata(value.get("meta"))
+    fields: list[tuple[str, Any]] = [
+        ("Namespace", address.get("namespace")),
+        ("Key", address.get("key")),
     ]
-    lines.extend(metadata_lines)
+
+    if title != "Deleted":
+        fields.append(("Value", value.get("data")))
+    if version is not None:
+        fields.append(("Version", version))
+    if wall_clock is not None:
+        fields.append(("Time", wall_clock))
+    fields.append((quorum_label, quorum))
+    if title == "Found" and version_quorum is not None:
+        fields.append(("Version quorum", version_quorum))
+
+    lines = [title]
+    lines.extend(_format_labeled_block(label, field) for label, field in fields)
     return "\n".join(lines)
-
-
-def _render(value: Any, as_json: bool) -> str:
-    display_value = _json_safe(value)
-    if as_json:
-        return json.dumps(display_value, ensure_ascii=False, indent=2, sort_keys=True)
-    return _render_pretty(value)
 
 
 async def _run_put(
@@ -300,11 +363,7 @@ async def _run_put(
     tourconf: str | Path | None,
     context_name: str | None,
 ) -> dict[str, Any] | None:
-    async with client(
-        "kv", endpoint="client", tourconf=tourconf, context_name=context_name
-    ) as kv_service:
-        if not isinstance(kv_service, KvService):
-            raise UnknownServiceError("Unknown service: kv")
+    async with _kv_service(tourconf, context_name) as kv_service:
         version = await kv_service.put(
             namespace=namespace, key=key, value=value, quorum_write=quorum_write
         )
@@ -319,11 +378,7 @@ async def _run_get(
     tourconf: str | Path | None,
     context_name: str | None,
 ) -> dict[str, Any] | None:
-    async with client(
-        "kv", endpoint="client", tourconf=tourconf, context_name=context_name
-    ) as kv_service:
-        if not isinstance(kv_service, KvService):
-            raise UnknownServiceError("Unknown service: kv")
+    async with _kv_service(tourconf, context_name) as kv_service:
         response = await kv_service.get(
             namespace=namespace, key=key, quorum_read=quorum_read
         )
@@ -338,11 +393,7 @@ async def _run_delete(
     tourconf: str | Path | None,
     context_name: str | None,
 ) -> dict[str, Any] | None:
-    async with client(
-        "kv", endpoint="client", tourconf=tourconf, context_name=context_name
-    ) as kv_service:
-        if not isinstance(kv_service, KvService):
-            raise UnknownServiceError("Unknown service: kv")
+    async with _kv_service(tourconf, context_name) as kv_service:
         version = await kv_service.delete(
             namespace=namespace, key=key, quorum_write=quorum_write
         )
@@ -356,13 +407,74 @@ async def _run_repair(
     tourconf: str | Path | None,
     context_name: str | None,
 ) -> dict[str, Any]:
-    async with client(
-        "kv", endpoint="client", tourconf=tourconf, context_name=context_name
-    ) as kv_service:
-        if not isinstance(kv_service, KvService):
-            raise UnknownServiceError("Unknown service: kv")
+    async with _kv_service(tourconf, context_name) as kv_service:
         result = await kv_service.repair(token=token, quorum_write=quorum_write)
         return dict(result)
+
+
+async def kv_explain(
+    *,
+    address: str,
+    key: str,
+    namespace: str,
+    key_type: TypeName = "str",
+    namespace_type: TypeName = "auto",
+    as_json: bool = False,
+    tourconf: str | Path | None = None,
+    context_name: str | None = None,
+) -> str:
+    try:
+        typed_key = _parse_typed_value(key, key_type)
+        typed_namespace = _parse_typed_value(namespace, namespace_type)
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise_user_error(f"Invalid KV input: {exc}")
+
+    try:
+        async with peer_service("node", address, tourconf, context_name) as service:
+            assert isinstance(service, NodeService)
+            report = await service.explain(namespace=typed_namespace, key=typed_key)
+    except (
+        OSError,
+        ValueError,
+        OverflowError,
+        KeyError,
+        TimeoutError,
+        UnknownServiceError,
+        RequestRejectedError,
+        EnvelopeError,
+    ) as exc:
+        raise_user_error(_kv_error_message(exc, context_name))
+
+    document = report.to_dict()
+    document["namespace"] = _json_safe(typed_namespace)
+    document["key"] = _json_safe(typed_key)
+    document["complete"] = len(report.preferences) == report.replication_factor
+    if as_json:
+        return render_json(document)
+
+    rows = [
+        (str(rank), item.node_id, item.address, item.phase, item.probe or "—")
+        for rank, item in enumerate(report.preferences, 1)
+    ]
+    lines = [
+        f"Key placement · observer: {report.observer}",
+        "",
+        f"  {'Namespace':<20}{_stringify_pretty_value(typed_namespace)}",
+        f"  {'Key':<20}{_stringify_pretty_value(typed_key)}",
+        f"  {'Partition':<20}{report.partition}",
+        "",
+    ]
+    lines.extend(
+        "    " + line
+        for line in render_table(
+            ("Preference", "Node", "Address", "Phase", "Probe"), rows
+        )
+    )
+    status = "Complete" if len(rows) == report.replication_factor else "Incomplete"
+    lines.extend(
+        ["", f"{status} preference list: {len(rows)}/{report.replication_factor}"]
+    )
+    return "\n".join(lines)
 
 
 async def kv_put(
@@ -388,7 +500,7 @@ async def kv_put(
         ValueError,
         json.JSONDecodeError,
     ) as exc:
-        _raise_user_error(f"Invalid KV input: {exc}")
+        raise_user_error(f"Invalid KV input: {exc}")
 
     try:
         version = await _run_put(
@@ -400,9 +512,17 @@ async def kv_put(
             context_name=context_name,
         )
     except Exception as exc:
-        _raise_user_error(_kv_error_message(exc, context_name))
+        raise_user_error(_kv_error_message(exc, context_name))
 
-    return _render(version, as_json)
+    if as_json:
+        return render_json(_json_safe(version))
+
+    return _format_record(
+        version,
+        title="Written",
+        quorum_label="Write quorum",
+        quorum=quorum_write,
+    )
 
 
 async def kv_get(
@@ -420,7 +540,7 @@ async def kv_get(
         typed_key = _parse_typed_value(key, key_type)
         typed_namespace = _parse_typed_value(namespace, namespace_type)
     except (ValueError, json.JSONDecodeError) as exc:
-        _raise_user_error(f"Invalid KV input: {exc}")
+        raise_user_error(f"Invalid KV input: {exc}")
 
     try:
         version = await _run_get(
@@ -431,9 +551,17 @@ async def kv_get(
             context_name=context_name,
         )
     except Exception as exc:
-        _raise_user_error(_kv_error_message(exc, context_name))
+        raise_user_error(_kv_error_message(exc, context_name))
 
-    return _render(version, as_json)
+    if as_json:
+        return render_json(_json_safe(version))
+
+    return _format_record(
+        version,
+        title="Found",
+        quorum_label="Read quorum",
+        quorum=quorum_read,
+    )
 
 
 async def kv_delete(
@@ -451,7 +579,7 @@ async def kv_delete(
         typed_key = _parse_typed_value(key, key_type)
         typed_namespace = _parse_typed_value(namespace, namespace_type)
     except (ValueError, json.JSONDecodeError) as exc:
-        _raise_user_error(f"Invalid KV input: {exc}")
+        raise_user_error(f"Invalid KV input: {exc}")
 
     try:
         version = await _run_delete(
@@ -462,9 +590,17 @@ async def kv_delete(
             context_name=context_name,
         )
     except Exception as exc:
-        _raise_user_error(_kv_error_message(exc, context_name))
+        raise_user_error(_kv_error_message(exc, context_name))
 
-    return _render(version, as_json)
+    if as_json:
+        return render_json(_json_safe(version))
+
+    return _format_record(
+        version,
+        title="Deleted",
+        quorum_label="Write quorum",
+        quorum=quorum_write,
+    )
 
 
 async def kv_repair(
@@ -476,7 +612,7 @@ async def kv_repair(
     context_name: str | None = None,
 ) -> str:
     if not token.strip():
-        _raise_user_error("Invalid KV input: repair token must not be empty")
+        raise_user_error("Invalid KV input: repair token must not be empty")
 
     try:
         result = await _run_repair(
@@ -486,26 +622,22 @@ async def kv_repair(
             context_name=context_name,
         )
     except Exception as exc:
-        _raise_user_error(_kv_error_message(exc, context_name))
+        raise_user_error(_kv_error_message(exc, context_name))
 
     if as_json:
-        return json.dumps(
-            _json_safe(result), ensure_ascii=False, indent=2, sort_keys=True
-        )
+        return render_json(_json_safe(result))
+
     return _render_repair(result)
 
 
 def _render_repair(result: Mapping[str, Any]) -> str:
     issue = result.get("issue")
     replicas = result.get("replicas")
-    summary = {
-        "repaired": "Repaired.",
-        "already_durable": "Already durable, nothing to copy.",
-    }.get(str(issue), str(issue))
     return "\n".join(
         [
-            _format_labeled_block("Issue:", summary),
-            _format_labeled_block("Replicas:", replicas),
-            _format_labeled_block("Token:", result.get("token")),
+            "Write repair",
+            _format_labeled_block("Result", issue),
+            _format_labeled_block("Replicas", replicas),
+            _format_labeled_block("Token", result.get("token")),
         ]
     )

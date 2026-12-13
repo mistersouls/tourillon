@@ -12,24 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import json
 from dataclasses import asdict
 from pathlib import Path
-from typing import Literal, NoReturn
+from typing import Literal
 
 from tourclient import ProbeService, client
 from tourclient.exception import UnknownServiceError
-from tourctl.core.error import PROBE_ERROR_PROFILE, handle_error
-
-
-def _raise_user_error(message: str) -> NoReturn:
-    raise SystemExit(message)
-
-
-def _probe_error_message(exc: Exception, context_name: str | None) -> str:
-    if isinstance(exc, UnknownServiceError):
-        return str(exc)
-    return handle_error(exc, context_name, PROBE_ERROR_PROFILE)
+from tourctl.core.error import PROBE_ERROR_PROFILE, handle_error, raise_user_error
+from tourctl.core.render import render_json
 
 
 async def _run_probe_ping(
@@ -63,6 +53,6 @@ async def ping_probe(
             context_name=context_name,
         )
     except Exception as exc:
-        _raise_user_error(_probe_error_message(exc, context_name))
+        raise_user_error(handle_error(exc, context_name, PROBE_ERROR_PROFILE))
 
-    return json.dumps(asdict(probe_pong), ensure_ascii=False, indent=2, sort_keys=True)
+    return render_json(asdict(probe_pong))

@@ -17,7 +17,7 @@ import ssl
 import pytest
 
 from tourclient.exception import UnknownServiceError
-from tourctl.core.error import handle_error
+from tourctl.core.error import handle_error, raise_user_error
 from tourlib import ValidationError
 from tourlib.exceptions import ProtocolError, ResponseError, UnknownContextError
 
@@ -61,3 +61,9 @@ def test_handle_error_returns_expected_message(
     expected: str,
 ) -> None:
     assert expected in handle_error(exc, context_name)
+
+
+@pytest.mark.tourctl
+def test_raise_user_error_exits_with_message() -> None:
+    with pytest.raises(SystemExit, match="actionable error"):
+        raise_user_error("actionable error")

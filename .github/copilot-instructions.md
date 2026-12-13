@@ -22,7 +22,7 @@ hinted handoff, join, drain and periodic reconciliation. Every socket is mTLS-au
 - Keep every function at cyclomatic complexity `<= 8`.
 - E2E tests (`tests/e2e/`) must drive the real executables — never monkeypatch, stub or fake the app under test.
 - Never commit secrets or certificate material; never hand-edit `uv.lock`.
-- No public release yet (`0.1.0.devN`): do not add backward-compatibility shims, lenient decoding of missing fields, or migrations for older nodes or data.
+- No backward compatibility until the maintainers announce an alpha (`0.1.0.devN` today): no compatibility shims, lenient decoding, migrations, deprecated aliases, legacy commands or dual code paths. When a feature replaces another, delete the old one outright (handler, kind, model, service, CLI, tests, docs).
 
 ## Commands
 

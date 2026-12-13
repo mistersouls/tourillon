@@ -16,6 +16,7 @@ from time import time
 
 from tourclient.core.transport import Transport
 from tourlib import Serializer
+from tourlib.constant import ENVELOPE_RESPONSE_TIMEOUT
 from tourlib.exceptions import ResponseError
 from tourlib.models.probe import ProbePong
 
@@ -31,13 +32,14 @@ class ProbeService:
         self._transport = transport
         self._serializer = serializer
 
-    async def ping(self) -> ProbePong:
+    async def ping(self, timeout: float = ENVELOPE_RESPONSE_TIMEOUT) -> ProbePong:
         response = await self._transport.request(
             kind="probe.ping",
             document={
                 "node_id": "client",
                 "timestamp_ms": int(time() * 1000),
             },
+            timeout=timeout,
         )
 
         if response.kind != "probe.pong":

@@ -16,15 +16,24 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
-from tourclient.core.services.inspect import InspectService
+from tourclient.core.services.ae import AeService
 from tourclient.core.services.kv import KvService
+from tourclient.core.services.membership import MembershipService
 from tourclient.core.services.node import NodeService
 from tourclient.core.services.probe import ProbeService
+from tourclient.core.services.status import StatusService
 from tourclient.core.transport import Transport
 from tourlib import Serializer
 
 # Service type alias for type hints
-ServiceType = ProbeService | InspectService | NodeService | KvService
+ServiceType = (
+    ProbeService
+    | StatusService
+    | NodeService
+    | KvService
+    | AeService
+    | MembershipService
+)
 
 
 @dataclass(frozen=True)
@@ -37,20 +46,33 @@ class ServiceRegistration:
 
 
 SERVICE_REGISTRY: dict[str, ServiceRegistration] = {
+    "membership": ServiceRegistration(
+        # Membership inspection and targeted gossip exchanges use the peer endpoint.
+        name="membership",
+        supported_endpoints=frozenset(["peer"]),
+        factory=MembershipService,
+    ),
     "probe": ServiceRegistration(
         name="probe",
         supported_endpoints=frozenset(["client", "peer"]),  # type: ignore[arg-type]
         factory=ProbeService,
     ),
-    "inspect": ServiceRegistration(
-        name="inspect",
+    "status": ServiceRegistration(
+        name="status",
         supported_endpoints=frozenset(["peer"]),  # type: ignore[arg-type]
-        factory=InspectService,
+        factory=StatusService,
     ),
     "node": ServiceRegistration(
         name="node",
+        # Node operations and placement inspection use the peer endpoint only.
         supported_endpoints=frozenset(["peer"]),  # type: ignore[arg-type]
         factory=NodeService,
+    ),
+    "ae": ServiceRegistration(
+        # The public service sends aediag.* requests; ae.* is reserved for peer sync.
+        name="ae",
+        supported_endpoints=frozenset(["peer"]),  # type: ignore[arg-type]
+        factory=AeService,
     ),
     "kv": ServiceRegistration(
         name="kv",
